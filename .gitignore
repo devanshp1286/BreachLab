@@ -1,0 +1,84 @@
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+secrets/
+*.secret
+*.secrets
+
+# Keys & certificates
+*.pem
+*.key
+*.crt
+*.cer
+*.der
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.csr
+*.pub
+id_rsa*
+id_ed25519*
+mitmproxy-ca*
+certs/
+keys/
+
+# Captured traffic & exports
+captures/
+traffic/
+exports/
+*.har
+*.pcap
+*.pcapng
+*.mitm
+*.saz
+
+# Database files & backups
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sql
+*.dump
+*.bak
+backups/
+pgdata/
+redisdata/
+
+# Evidence uploads & runtime storage
+evidence/
+uploads/
+storage/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.coverage
+htmlcov/
+
+# Node / Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+.vite/
+coverage/
+
+# Logs, temp, OS & IDE
+*.log
+logs/
+tmp/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
