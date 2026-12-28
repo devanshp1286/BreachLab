@@ -1,0 +1,307 @@
+name: breachlab
+
+services:
+  reverse_proxy:
+    build:
+      context: ./docker/caddy
+      dockerfile: Dockerfile
+    image: breachlab-reverse-proxy:phase1-task1
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: "1.0"
+    mem_limit: 256m
+    environment:
+      XDG_DATA_HOME: /tmp/caddy-data
+      XDG_CONFIG_HOME: /tmp/caddy-config
+    ports:
+      - "127.0.0.1:${EDGE_HTTPS_PORT:-443}:8443"
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+    secrets:
+      - dev_tls_cert
+      - dev_tls_key
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
+    networks:
+      - edge_net
+      - proxy_internal_net
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--no-check-certificate", "-q", "-O", "/dev/null", "https://127.0.0.1:8443/api/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: breachlab-frontend:phase1-task1
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    cpus: "0.5"
+    mem_limit: 128m
+    environment:
+      XDG_DATA_HOME: /tmp/caddy-data
+      XDG_CONFIG_HOME: /tmp/caddy-config
+    volumes:
+      - ./docker/caddy/Frontend.Caddyfile:/etc/caddy/Caddyfile:ro
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
+    networks:
+      - proxy_internal_net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  postgres:
+    image: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    cpus: "1.5"
+    mem_limit: 1024m
+    shm_size: 128m
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-breachlab}
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-postgres}
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_superuser_password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - listen_addresses=0.0.0.0
+      - -c
+      - log_connections=on
+      - -c
+      - log_disconnections=on
+    volumes:
+      - ${PGDATA_DIR:-./pgdata}:/var/lib/postgresql/data
+      - ./docker/postgres/init-roles.sh:/docker-entrypoint-initdb.d/10-init-roles.sh:ro
+    secrets:
+      - pg_superuser_password
+      - pg_migrator_password
+      - pg_app_rw_password
+      - pg_audit_append_password
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
+      - /var/run/postgresql:size=16m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0755
+    networks:
+      - data_net
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$(cat /run/secrets/pg_superuser_password)\" pg_isready -h 127.0.0.1 -U \"${POSTGRES_SUPERUSER:-postgres}\" -d \"${POSTGRES_DB:-breachlab}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine@sha256:8da19c7399dca900c6822a1cf30f9d2285585e2c4b457ff4095b0f4500054d3f
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: "0.5"
+    mem_limit: 384m
+    entrypoint: ["/bin/sh", "/usr/local/bin/redis-entrypoint.sh"]
+    environment:
+      REDIS_USERNAME: ${REDIS_USERNAME:-breachlab_app}
+    volumes:
+      - ${REDISDATA_DIR:-./redisdata}:/data
+      - ./docker/redis/entrypoint.sh:/usr/local/bin/redis-entrypoint.sh:ro
+    secrets:
+      - redis_password
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
+    networks:
+      - app_internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli --user \"${REDIS_USERNAME:-breachlab_app}\" -h 127.0.0.1 ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: breachlab-backend:phase1-task1
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    cpus: "1.5"
+    mem_limit: 768m
+    environment:
+      BREACHLAB_ENV: ${BREACHLAB_ENV:-production}
+      BREACHLAB_ROLE: api
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://localhost,https://127.0.0.1}
+      DEV_ALLOW_INSECURE_LOCALHOST: ${DEV_ALLOW_INSECURE_LOCALHOST:-false}
+      SECRETS_DIR: /run/secrets
+      POSTGRES_DB: ${POSTGRES_DB:-breachlab}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_USER: app_rw
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_USERNAME: ${REDIS_USERNAME:-breachlab_app}
+      PLATFORM_SELF_HOSTS: ${PLATFORM_SELF_HOSTS:-localhost,127.0.0.1}
+      PLATFORM_RESERVED_CIDRS: ${PLATFORM_RESERVED_CIDRS:-172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.14.0/24}
+    secrets:
+      - kek
+      - audit_hmac_key
+      - session_hash_salt
+      - pg_app_rw_password
+      - redis_password
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
+    networks:
+      - proxy_internal_net
+      - app_internal_net
+      - data_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3); assert r.status == 200"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  worker:
+    image: breachlab-backend:phase1-task1
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: "1.0"
+    mem_limit: 512m
+    command: ["python", "-m", "worker_main"]
+    environment:
+      BREACHLAB_ENV: ${BREACHLAB_ENV:-production}
+      BREACHLAB_ROLE: worker
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://localhost,https://127.0.0.1}
+      DEV_ALLOW_INSECURE_LOCALHOST: ${DEV_ALLOW_INSECURE_LOCALHOST:-false}
+      SECRETS_DIR: /run/secrets
+      POSTGRES_DB: ${POSTGRES_DB:-breachlab}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_USER: app_rw
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_USERNAME: ${REDIS_USERNAME:-breachlab_app}
+      PLATFORM_SELF_HOSTS: ${PLATFORM_SELF_HOSTS:-localhost,127.0.0.1}
+      PLATFORM_RESERVED_CIDRS: ${PLATFORM_RESERVED_CIDRS:-172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.14.0/24}
+    secrets:
+      - kek
+      - audit_hmac_key
+      - session_hash_salt
+      - pg_app_rw_password
+      - redis_password
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
+    networks:
+      - app_internal_net
+      - data_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; p='/tmp/worker.heartbeat'; assert os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 30"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+secrets:
+  kek:
+    file: ${SECRETS_DIR:-./secrets}/kek
+  audit_hmac_key:
+    file: ${SECRETS_DIR:-./secrets}/audit_hmac_key
+  session_hash_salt:
+    file: ${SECRETS_DIR:-./secrets}/session_hash_salt
+  pg_superuser_password:
+    file: ${SECRETS_DIR:-./secrets}/pg_superuser_password
+  pg_migrator_password:
+    file: ${SECRETS_DIR:-./secrets}/pg_migrator_password
+  pg_app_rw_password:
+    file: ${SECRETS_DIR:-./secrets}/pg_app_rw_password
+  pg_audit_append_password:
+    file: ${SECRETS_DIR:-./secrets}/pg_audit_append_password
+  redis_password:
+    file: ${SECRETS_DIR:-./secrets}/redis_password
+  dev_tls_cert:
+    file: ${SECRETS_DIR:-./secrets}/dev_tls_cert.pem
+  dev_tls_key:
+    file: ${SECRETS_DIR:-./secrets}/dev_tls_key.pem
+
+networks:
+  edge_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.10.0/24
+  proxy_internal_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.11.0/24
+  app_internal_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.12.0/24
+  data_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.13.0/24

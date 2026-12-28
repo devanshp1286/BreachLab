@@ -1,0 +1,41 @@
+# Isolated local lab overlay (dev/test only).
+# Lab containers are attached strictly to internal lab_targets_net and NEVER
+# reachable from postgres, redis, backend, worker, frontend, or reverse_proxy.
+
+services:
+  lab_juice_shop:
+    image: bkimminich/juice-shop:v17.1.1
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    cpus: "1.0"
+    mem_limit: 512m
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    networks:
+      - lab_targets_net
+
+  lab_dvwa:
+    image: vulnerables/web-dvwa:1.10
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    cpus: "1.0"
+    mem_limit: 512m
+    networks:
+      - lab_targets_net
+
+networks:
+  lab_targets_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.14.0/24
