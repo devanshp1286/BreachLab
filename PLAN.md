@@ -118,7 +118,7 @@ BreachLab/
 ### Network Segmentation & Container Hardening
 | Service | Networks | Internal Only? | Host Ports | Notes |
 | --- | --- | :---: | --- | --- |
-| `reverse_proxy` (Caddy) | `edge_net`, `proxy_internal_net` | Edge + Internal | `127.0.0.1:${EDGE_HTTPS_PORT:-443}:8443` | **Only** service publishing a port and attached to `edge_net` |
+| `reverse_proxy` (Caddy) | `edge_net`, `proxy_internal_net` | Edge + Internal | `127.0.0.1:${EDGE_HTTPS_PORT:-443}:8443` | **Only** service publishing a port and attached to `edge_net`; runs `init: true` to reap healthcheck `ssl_client` children |
 | `frontend` (Caddy static) | `proxy_internal_net` | **Yes** | None | Static UI only; zero egress |
 | `backend` (FastAPI) | `proxy_internal_net`, `app_internal_net`, `data_net` | **Yes** | None | **Internal networks only; zero internet egress** |
 | `worker` | `app_internal_net`, `data_net` | **Yes** | None | Authz expiry & daily audit verifier |
@@ -213,7 +213,8 @@ No Phase 2–8 proxy/Repeater/scanner buttons or mock data.
 1. **Repo skeleton, Docker Compose (internal-only `backend`), secrets bootstrap & fail-fast config** — `compose.yaml`, `compose.lab.yaml`, Caddy dev TLS, `proxy_internal_net`, Postgres role init, Redis ACL, `bootstrap_secrets.sh`, `backend/app/config.py`, minimal `/api/v1/health`, minimal `worker_main.py`, minimal static `frontend`.
    - *Tests:* `docker compose config`, healthy stack boot, wrong DB/Redis auth rejected, `postgres`/`redis`/`backend`/`frontend`/`worker` unpublished, only `reverse_proxy` publishes a port and sits on `edge_net`, **`backend` cannot reach the internet**, config validator rejects missing/weak/world-readable secrets.
 2. **Database migrations (`0001`–`0008`), DB roles, `audit_chain_owner`, RLS & crypto module** — Envelope AES-256-GCM, Argon2id, HMAC, Alembic migrations, `FORCE RLS`, `audit_chain_owner` functions, blocking triggers.
-3. **Append-only hash-chained audit service & multi-project verifier** — Transactional `append_audit_event(...)`, secret scrubber, `60 s` noise aggregator, `verify_audit_chain()` endpoint/job, multi-project RLS tests.
+3. **Append-only hash-chained audit service & multi-project verifier** — Transactional `append_audit_event(...)`, secret scrubber, `60 s` noise aggregator, HMAC-signed checkpoint helper (`create_signed_checkpoint` / `verify_against_external_checkpoint`), startup/daily worker verifier job, multi-project RLS/tamper/rollback tests. *(HTTP routes `/audit/events`, `/audit/verify`, `/audit/export` bind once auth/RBAC middleware exists in Tasks 4–6.)*
+   - *Limitation without external checkpoint:* `verify_audit_chain()` detects tail truncation of `audit_events` alone (`CHAIN_HEAD_MISMATCH`), but **cannot** detect a privileged attacker/snapshot rollback that truncates `audit_events` AND rewinds `audit_chain_head` (plus any in-DB checkpoints after `k`). Even with an external HMAC-signed checkpoint, events appended *after* the latest exported checkpoint `seq_no` remain vulnerable to tail truncation until exported to external WORM storage.
 4. **Error contract, CSRF, sessions & WebSocket hub** — `ErrorResponse`, opaque SHA-256 sessions, `__Host-` cookies, CSRF/Origin checks, rotation/TTLs/eviction, WS first-frame CSRF auth (query-string CSRF rejected), `4403` rooms, `≤ 5 s` close.
 5. **Authentication, mandatory TOTP MFA, recovery codes & lockout** — Timing-mitigated login, `enrollment_only` gate, TOTP replay guard, `10` recovery codes, progressive lockout, password change, step-up.
 6. **Admin user management, dual-control MFA reset & offline CLI** — `/admin/users`, `mfa_reset_requests`, `offline_mfa_reset.py` with `--break-glass` logic via `audit_append`.

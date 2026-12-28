@@ -12,9 +12,12 @@ import psycopg
 import redis
 
 from app.config import Settings
+from app.db.session import DatabaseConfig, build_engine
+from app.workers.audit_verifier import run_audit_integrity_check
 
 HEARTBEAT_PATH = Path("/tmp/worker.heartbeat")
 POLL_SECONDS = 5.0
+AUDIT_VERIFY_INTERVAL_SECONDS = 86400.0
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("breachlab.worker")
@@ -58,6 +61,19 @@ def main() -> int:
         decode_responses=True,
     )
 
+    engine = build_engine(
+        DatabaseConfig(
+            host=settings.postgres_host,
+            port=settings.postgres_port,
+            dbname=settings.postgres_db,
+            user=settings.postgres_user,
+            password=settings.postgres_password,
+        ),
+        pool_size=2,
+        max_overflow=2,
+    )
+    last_audit_verify: float | None = None
+
     stop_requested = False
 
     def _handle_stop(_signum: int, _frame: object) -> None:
@@ -74,6 +90,13 @@ def main() -> int:
                 tmp = HEARTBEAT_PATH.with_suffix(".tmp")
                 tmp.write_text(str(int(time.time())), encoding="utf-8")
                 os.replace(tmp, HEARTBEAT_PATH)
+                now = time.monotonic()
+                if last_audit_verify is None or (now - last_audit_verify >= AUDIT_VERIFY_INTERVAL_SECONDS):
+                    try:
+                        run_audit_integrity_check(engine, hmac_salt=settings.audit_hmac_key)
+                    except Exception:
+                        logger.warning("Scheduled audit integrity check encountered an error.")
+                    last_audit_verify = now
             else:
                 if HEARTBEAT_PATH.exists():
                     HEARTBEAT_PATH.unlink()
@@ -82,6 +105,7 @@ def main() -> int:
                     break
                 time.sleep(0.1)
     finally:
+        engine.dispose()
         rclient.close()
         logger.info("BreachLab worker stopped cleanly.")
     return 0

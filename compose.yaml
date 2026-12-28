@@ -6,6 +6,7 @@ services:
       context: ./docker/caddy
       dockerfile: Dockerfile
     image: breachlab-reverse-proxy:phase1-task1
+    init: true
     restart: unless-stopped
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     read_only: true
