@@ -225,3 +225,6 @@ No Phase 2–8 proxy/Repeater/scanner buttons or mock data.
 11. **Authorization records & encrypted evidence storage** — Lifecycle, distinct approver, magic-byte MIME check, encrypted UUID blob storage, `approved_scope_hash`/`effective_scope_hash`, expiry sweep, widening/tightening enforcement.
 12. **Frontend Phase 1 UI (all 11 screens)** — React/TypeScript/Vite/Tailwind + Vitest + Playwright E2E flow.
 13. **Phase 1 verification pass & docs** — Full test suite, update `README.md` and `PROGRESS.md`.
+
+### Later Hardening Items (Post-Task / Operational)
+- **Scheduled external export of signed audit checkpoints:** Run a periodic worker job that calls `create_signed_checkpoint(...)` and exports the HMAC-signed checkpoint (`seq_no`, `event_hash`, `hmac_sig`) to append-only/WORM storage **outside the PostgreSQL database** (closing the tail-truncation/snapshot-rollback gap for everything at or before the latest exported checkpoint).

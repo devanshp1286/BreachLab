@@ -48,7 +48,20 @@
     - Task 3 DB integration (`test_audit_service_db.py`): `Ran 4 tests in 34.675s — OK` (`12`-thread/36-event concurrent appends across `project_a`/`project_b`/global, secret redaction + RLS listing, mutation rollback on failed audit insert trigger, edit/delete/tail-truncate/head-rewind + external checkpoint verification).
     - Task 2 DB security (`test_db_security.py`): `Ran 6 tests in 52.874s — OK`.
     - Task 1 infra & config (`tests/infra`): `Ran 19 tests in 1.947s — OK`.
-- [ ] **Task 4** — Error contract, CSRF, sessions & WebSocket hub (first-frame CSRF; query-string CSRF rejected)
+- [x] **Task 4 — Error contract, CSRF, sessions & WebSocket hub (first-frame CSRF; query-string CSRF rejected)**
+  - **Built:**
+    - [errors.py](file:///home/mantra/Documents/BreachLab/backend/app/schemas/errors.py): `ErrorDetail`, `ErrorResponse`, `AppError`, and global FastAPI handlers (`AppError`, sanitized `RequestValidationError`, `StarletteHTTPException`, and generic unhandled `Exception` hiding tracebacks/DB DSNs/IPs/raw input values).
+    - [sessions.py](file:///home/mantra/Documents/BreachLab/backend/app/services/sessions.py): Opaque `≥ 256-bit` SHA-256-hashed sessions stored in PostgreSQL + Redis, `__Host-bl_session` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, no `Domain`), strict `Origin`/`Referer` + `X-CSRF-Token` validation, rotation (revokes old ID/token/CSRF and issues fresh ones + `session.rotated` audit), `30 min` idle / `12 h` absolute / `10 min` step-up expiry, max `5` concurrent sessions per user (6th evicts oldest + revokes proxy creds + `session.evicted` audit), single/all revocation publishing `ws:revocations`, fail-closed `503` when DB or Redis is unavailable.
+    - [ws_hub.py](file:///home/mantra/Documents/BreachLab/backend/app/services/ws_hub.py) & [ws.py](file:///home/mantra/Documents/BreachLab/backend/app/api/v1/ws.py): Rejects forbidden query-string auth/CSRF params (`?csrf=`, `?csrf_token=`, `?token=`, etc.), enforces mandatory strict `Origin`, validates session cookie against Redis + PostgreSQL, enforces `10` conn/user, `30 s` ping, `256 KB` frame cap, requires first JSON frame `{"action":"auth","csrf_token":"..."}` within `5 s` (else `4403`), enforces project/admin room membership (else `4403`), dedicated `redis_pubsub` connection (`socket_timeout=None`), closes sockets with `4401` on revocation (`≤ 5 s`) and `1011` fail-closed on Redis interruption.
+    - [deps.py](file:///home/mantra/Documents/BreachLab/backend/app/api/deps.py), [sessions.py (API)](file:///home/mantra/Documents/BreachLab/backend/app/api/v1/sessions.py), and [main.py](file:///home/mantra/Documents/BreachLab/backend/app/main.py): Registered `GET /api/v1/me/sessions`, `DELETE /api/v1/me/sessions/{session_id}`, `POST /api/v1/me/sessions/revoke-all`, and `GET /ws`. **Zero test-only login routes.**
+    - Added later hardening item to [PLAN.md](file:///home/mantra/Documents/BreachLab/PLAN.md): scheduled export of signed audit checkpoints to storage outside the database.
+    - Tests: [test_sessions_errors.py](file:///home/mantra/Documents/BreachLab/backend/tests/unit/test_sessions_errors.py) & [test_sessions_ws.py](file:///home/mantra/Documents/BreachLab/backend/tests/integration/test_sessions_ws.py).
+  - **Test results (`44/44` passing):**
+    - Unit (`test_sessions_errors.py` + `test_audit_service.py` + `test_crypto.py`): `Ran 13 tests in 0.413s — OK`.
+    - Task 4 integration (`test_sessions_ws.py`): `Ran 2 tests in 12.905s — OK` (zero test login routes, HTTP/WS CSRF & Origin, query-string CSRF rejected, rotation, idle/abs/step-up/`enrollment_only`, max-5 oldest eviction, `4403` room auth, `≤ 5 s` WS close on HTTP revoke, `1009` oversized frame, generic `422`/`500` errors, fail-closed `503` on Redis and PostgreSQL outages).
+    - Task 3 DB integration (`test_audit_service_db.py`): `Ran 4 tests in 18.460s — OK`.
+    - Task 2 DB security (`test_db_security.py`): `Ran 6 tests in 34.740s — OK`.
+    - Task 1 infra & config (`tests/infra`): `Ran 19 tests in 1.892s — OK`.
 - [ ] **Task 5** — Authentication, mandatory TOTP MFA, recovery codes & lockout
 - [ ] **Task 6** — Admin user management, dual-control MFA reset & offline CLI (`--break-glass`)
 - [ ] **Task 7** — Projects, memberships, RBAC matrix & legal hold

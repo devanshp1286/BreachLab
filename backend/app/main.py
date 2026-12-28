@@ -1,47 +1,42 @@
-"""BreachLab FastAPI entrypoint (Task 1: fail-fast config & health check only)."""
+"""BreachLab FastAPI entrypoint (Task 4: error contract, CSRF, sessions, and WebSocket hub)."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 import psycopg
+import redis
 import redis.asyncio as aioredis
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.api.v1.sessions import router as sessions_router
+from app.api.v1.ws import router as ws_router
 from app.config import Settings
+from app.db.session import DatabaseConfig, build_engine
+from app.schemas.errors import build_error_json, register_exception_handlers
+from app.services.ws_hub import WebSocketHub
 
 logger = logging.getLogger("breachlab.api")
 
 
-def _error_payload(
-    error_code: str,
-    message: str,
-    request_id: str,
-    *,
-    retryable: bool = False,
-    retry_after_seconds: int | None = None,
-) -> dict[str, object]:
-    payload: dict[str, object] = {
-        "error_code": error_code,
-        "message": message,
-        "request_id": request_id,
-        "retryable": retryable,
-    }
-    if retry_after_seconds is not None:
-        payload["retry_after_seconds"] = retry_after_seconds
-    return payload
-
-
-def create_app() -> FastAPI:
+def create_app(settings_override: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        settings = Settings.load()
-        redis_client = aioredis.Redis(
+        settings = settings_override or Settings.load()
+        db_cfg = DatabaseConfig(
+            host=settings.postgres_host,
+            port=settings.postgres_port,
+            dbname=settings.postgres_db,
+            user=settings.postgres_user,
+            password=settings.postgres_password,
+        )
+        db_engine = build_engine(db_cfg, pool_size=8, max_overflow=8)
+        redis_sync = redis.Redis(
             host=settings.redis_host,
             port=settings.redis_port,
             username=settings.redis_username,
@@ -50,12 +45,50 @@ def create_app() -> FastAPI:
             socket_timeout=2.0,
             decode_responses=True,
         )
+        redis_async = aioredis.Redis(
+            host=settings.redis_host,
+            port=settings.redis_port,
+            username=settings.redis_username,
+            password=settings.redis_password,
+            socket_connect_timeout=2.0,
+            socket_timeout=2.0,
+            decode_responses=True,
+        )
+        # Dedicated pub/sub connection: socket_timeout=None prevents spurious idle timeouts.
+        redis_pubsub = aioredis.Redis(
+            host=settings.redis_host,
+            port=settings.redis_port,
+            username=settings.redis_username,
+            password=settings.redis_password,
+            socket_connect_timeout=2.0,
+            socket_timeout=None,
+            health_check_interval=15,
+            decode_responses=True,
+        )
+        ws_hub = WebSocketHub()
+        stop_event = asyncio.Event()
+        listener_task = asyncio.create_task(ws_hub.run_revocation_listener(redis_pubsub, stop_event))
+
         app.state.settings = settings
-        app.state.redis = redis_client
+        app.state.db_engine = db_engine
+        app.state.redis_sync = redis_sync
+        app.state.redis = redis_async
+        app.state.redis_pubsub = redis_pubsub
+        app.state.ws_hub = ws_hub
         try:
             yield
         finally:
-            await redis_client.aclose()
+            stop_event.set()
+            listener_task.cancel()
+            try:
+                await listener_task
+            except asyncio.CancelledError:
+                pass
+            await ws_hub.close_all(code=1001, reason="SERVER_SHUTDOWN")
+            await redis_pubsub.aclose()
+            await redis_async.aclose()
+            redis_sync.close()
+            db_engine.dispose()
 
     app = FastAPI(
         title="BreachLab API",
@@ -64,6 +97,8 @@ def create_app() -> FastAPI:
         openapi_url=None,
         lifespan=lifespan,
     )
+
+    register_exception_handlers(app)
 
     @app.middleware("http")
     async def add_request_id(request: Request, call_next):
@@ -75,43 +110,11 @@ def create_app() -> FastAPI:
         response.headers["Cache-Control"] = "no-store"
         return response
 
-    @app.exception_handler(StarletteHTTPException)
-    async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
-        req_id = getattr(request.state, "request_id", str(uuid.uuid4()))
-        code_map = {
-            400: "BAD_REQUEST",
-            401: "UNAUTHENTICATED",
-            403: "FORBIDDEN",
-            404: "NOT_FOUND",
-            405: "METHOD_NOT_ALLOWED",
-            409: "CONFLICT",
-            413: "PAYLOAD_TOO_LARGE",
-            422: "VALIDATION_ERROR",
-            423: "LOCKED",
-            429: "RATE_LIMITED",
-            503: "SERVICE_UNAVAILABLE",
-        }
-        error_code = code_map.get(exc.status_code, "REQUEST_ERROR")
-        safe_msg = exc.detail if isinstance(exc.detail, str) and exc.status_code < 500 else "Request failed."
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=_error_payload(error_code, safe_msg, req_id, retryable=exc.status_code in {429, 503}),
-        )
-
-    @app.exception_handler(Exception)
-    async def unhandled_exception_handler(request: Request, _exc: Exception) -> JSONResponse:
-        req_id = getattr(request.state, "request_id", str(uuid.uuid4()))
-        logger.error("Unhandled API exception request_id=%s", req_id)
-        return JSONResponse(
-            status_code=500,
-            content=_error_payload("INTERNAL_ERROR", "An unexpected internal error occurred.", req_id),
-        )
-
     @app.get("/api/v1/health")
     async def health(request: Request) -> JSONResponse:
         settings: Settings = request.app.state.settings
         redis_client: aioredis.Redis = request.app.state.redis
-        req_id = getattr(request.state, "request_id", str(uuid.uuid4()))
+        req_id = str(getattr(request.state, "request_id", uuid.uuid4()))
 
         db_ok = False
         try:
@@ -144,23 +147,17 @@ def create_app() -> FastAPI:
                     "checks": {"database": "ok", "redis": "ok"},
                 },
             )
-        return JSONResponse(
+        resp = build_error_json(
             status_code=503,
-            content={
-                **_error_payload(
-                    "DEPENDENCY_UNAVAILABLE",
-                    "One or more required services are unavailable.",
-                    req_id,
-                    retryable=True,
-                ),
-                "status": "degraded",
-                "checks": {
-                    "database": "ok" if db_ok else "unavailable",
-                    "redis": "ok" if redis_ok else "unavailable",
-                },
-            },
+            error_code="DEPENDENCY_UNAVAILABLE",
+            message="One or more required services are unavailable.",
+            request_id=req_id,
+            retryable=True,
         )
+        return resp
 
+    app.include_router(sessions_router)
+    app.include_router(ws_router)
     return app
 
 

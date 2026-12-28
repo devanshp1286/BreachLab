@@ -1,0 +1,85 @@
+"""FastAPI dependencies for session, CSRF, Origin, and step-up enforcement."""
+
+from __future__ import annotations
+
+from fastapi import Depends, Request
+import redis
+from sqlalchemy import Engine
+
+from app.config import Settings
+from app.schemas.errors import AppError
+from app.services.sessions import (
+    CSRF_HEADER_NAME,
+    ActiveSession,
+    cookie_name,
+    require_fresh_step_up,
+    validate_session,
+    verify_csrf_token,
+    verify_origin,
+)
+
+
+def get_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
+def get_db_engine(request: Request) -> Engine:
+    return request.app.state.db_engine
+
+
+def get_redis_sync(request: Request) -> redis.Redis:
+    return request.app.state.redis_sync
+
+
+def require_active_session(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    engine: Engine = Depends(get_db_engine),
+    rclient: redis.Redis = Depends(get_redis_sync),
+) -> ActiveSession:
+    cname = cookie_name(dev_allow_insecure_localhost=settings.dev_allow_insecure_localhost)
+    raw_token = request.cookies.get(cname)
+    try:
+        with engine.begin() as conn:
+            return validate_session(
+                conn,
+                rclient,
+                session_token=raw_token,
+                salt=settings.session_hash_salt,
+                require_state="active",
+                touch=True,
+            )
+    except AppError:
+        raise
+    except Exception as exc:
+        raise AppError(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "Authentication service is temporarily unavailable.",
+            retryable=True,
+            log_note=type(exc).__name__,
+        ) from exc
+
+
+def require_csrf(
+    request: Request,
+    session: ActiveSession = Depends(require_active_session),
+    settings: Settings = Depends(get_settings),
+) -> ActiveSession:
+    verify_origin(
+        origin_header=request.headers.get("origin"),
+        referer_header=request.headers.get("referer"),
+        allowed_origins=settings.allowed_origins,
+        require_origin_header=False,
+    )
+    verify_csrf_token(
+        presented_token=request.headers.get(CSRF_HEADER_NAME),
+        expected_csrf_hash=session.csrf_token_hash,
+        salt=settings.session_hash_salt,
+    )
+    return session
+
+
+def require_step_up(session: ActiveSession = Depends(require_csrf)) -> ActiveSession:
+    require_fresh_step_up(session)
+    return session
