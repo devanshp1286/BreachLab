@@ -14,11 +14,11 @@
    - `frontend`, `backend`, `worker`, `redis`, and `postgres` sit exclusively on `internal: true` networks with zero published host ports and zero internet egress.
    - Automated test proves `backend` cannot reach the internet (DNS & raw TCP) and Docker Compose inspection proves only `reverse_proxy` publishes a port and attaches to a non-internal network.
 2. **Global audit chain append & verification across RLS without cross-project reads:**
-   - Dedicated `NOLOGIN` PostgreSQL role `audit_chain_owner` with `BYPASSRLS` owns a single-row `audit_chain_head` table (`last_seq_no`, `last_event_hash`) plus two `SECURITY DEFINER` functions (`SET search_path = pg_catalog, public`):
-     - `append_audit_event(...)`: acquires `pg_advisory_xact_lock`, computes monotonic `seq_no` and `prev_hash` from `audit_chain_head`, inserts into `audit_events`, and updates `audit_chain_head` atomically inside the caller's transaction.
-     - `verify_audit_chain()`: scans all `audit_events` rows across all projects in `seq_no` order despite RLS and returns integrity status plus the first offending `seq_no` if tampered/missing.
-   - Neither `app_rw` nor `audit_append` has `BYPASSRLS`, `UPDATE`, `DELETE`, or `TRUNCATE` on `audit_events`. Direct `SELECT` on `audit_events` remains strictly governed by `FORCE RLS` (`Admin`/`Auditor` = all rows; `Project Owner` = own `project_id` rows only; `Tester`/`Viewer`/unset = 0 rows).
-   - Verified by multi-project tests (`project_a`, `project_b`, global events).
+   - Dedicated `NOLOGIN` PostgreSQL role `audit_chain_owner` with `BYPASSRLS` owns a single-row `audit_chain_head` table (`last_seq_no`, `last_event_hash`) plus the internal hash helper `_compute_audit_event_hash(...)` and two `SECURITY DEFINER` functions (`SET search_path = pg_catalog, pg_temp`, all objects explicitly schema-qualified under `public.*` / `pg_catalog.*`, `EXECUTE` revoked from `PUBLIC`):
+     - `public.append_audit_event(...)`: acquires `pg_catalog.pg_advisory_xact_lock`, computes monotonic `seq_no` and `prev_hash` from `public.audit_chain_head`, inserts into `public.audit_events`, and updates `public.audit_chain_head` atomically inside the caller's transaction.
+     - `public.verify_audit_chain()`: scans all `public.audit_events` rows across all projects in `seq_no` order despite RLS and returns integrity status plus the first offending `seq_no` if tampered/missing.
+   - Neither `app_rw` nor `audit_append` has `BYPASSRLS`, `UPDATE`, `DELETE`, or `TRUNCATE` on `audit_events` (or `EXECUTE` on `_compute_audit_event_hash`, or access to `audit_chain_head`). Direct `INSERT` on `public.audit_events` is denied by RLS policy `WITH CHECK (false)`. Direct `SELECT` on `audit_events` remains strictly governed by `FORCE RLS` (`Admin`/`Auditor` = all rows; `Project Owner` = own `project_id` rows only; `Tester`/`Viewer`/unset = 0 rows).
+   - Verified by multi-project tests (`project_a`, `project_b`, global events) and temporary/look-alike schema hijack tests.
 3. **Build order (`egress_guard` before scope & authorizations; proxy credentials after projects):**
    - `packages/egress_guard` + AST import guard + negative security tests (Task 9) are built **before** Target Scope/Lab Targets/Pass-Through (Task 10) and Authorizations (Task 11).
    - Proxy credential issuance/revocation is placed in Task 8, **after** Projects & Memberships (Task 7).
@@ -138,7 +138,7 @@ All containers run as non-root UID/GID (`1000:1000`), `read_only: true` root fil
 - `migrator`: DDL owner used exclusively by Alembic.
 - `app_rw`: DML on app tables; `INSERT`/`SELECT` only on `audit_events` (no `UPDATE`/`DELETE`/`TRUNCATE`, no `BYPASSRLS`); `EXECUTE` on `append_audit_event(...)` and `verify_audit_chain()` (latter gated to `Admin`/`Auditor` by API RBAC).
 - `audit_append`: `INSERT`/`SELECT` only on `audit_events` (no `BYPASSRLS`); `EXECUTE` on `append_audit_event(...)` and `verify_audit_chain()`; used by offline CLI and standalone audit writers.
-- `audit_chain_owner`: `NOLOGIN`, `BYPASSRLS`, owns `audit_chain_head` (1 row, no project payload) and `SECURITY DEFINER` functions `append_audit_event(...)` and `verify_audit_chain()` with `SET search_path = pg_catalog, public`. Has `SELECT`/`INSERT` (never `UPDATE`/`DELETE`/`TRUNCATE`) on `audit_events`.
+- `audit_chain_owner`: `NOLOGIN`, `BYPASSRLS`, owns `public.audit_chain_head` (1 row, no project payload), internal `public._compute_audit_event_hash(...)`, and `SECURITY DEFINER` functions `public.append_audit_event(...)` and `public.verify_audit_chain()` with `SET search_path = pg_catalog, pg_temp`, all objects schema-qualified (`pg_catalog.*` / `public.*`), and `EXECUTE` revoked from `PUBLIC`. Has `SELECT`/`INSERT` (never `UPDATE`/`DELETE`/`TRUNCATE`) on `public.audit_events`.
 - **RLS:** `FORCE ROW LEVEL SECURITY` on all project-owned tables and `audit_events`. Missing transaction context (`app.current_user_id`, `app.current_project_id`, `app.platform_role`, `app.project_role`) fails closed with 0 rows.
 
 ### Alembic Migrations (`0001`–`0008`)

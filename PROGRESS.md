@@ -20,7 +20,20 @@
     - `backend` cannot reach `1.1.1.1:443`, `8.8.8.8:53`, or resolve `example.com`.
     - PostgreSQL uses `scram-sha-256` and rejects wrong auth; Redis rejects unauthenticated and wrong-password connections and returns `NOPERM` on `FLUSHALL`, `CONFIG GET *`, and `MODULE LIST`.
   - **Test result:** `Ran 19 tests in 1.852s — OK` (`10` config validator unit tests + `4` Compose static security tests + `5` live stack tests).
-- [ ] **Task 2** — Database migrations (`0001`–`0008`), DB roles, `audit_chain_owner`, RLS & crypto module
+- [x] **Task 2 — Database migrations (`0001`–`0008`), DB roles, `audit_chain_owner`, RLS & crypto module**
+  - **Built:**
+    - Added `sqlalchemy`, `alembic`, `cryptography`, and `argon2-cffi` to [pyproject.toml](file:///home/mantra/Documents/BreachLab/backend/pyproject.toml); added `profiles: ["migrate"]` `migrator` service to [compose.yaml](file:///home/mantra/Documents/BreachLab/compose.yaml) (`data_net` only, receives only `pg_migrator_password`); copied `alembic/` and `alembic.ini` into [backend/Dockerfile](file:///home/mantra/Documents/BreachLab/backend/Dockerfile).
+    - Crypto module (`backend/app/crypto/`): AES-256-GCM envelope encryption + scope-bound DEK wrap/unwrap ([envelope.py](file:///home/mantra/Documents/BreachLab/backend/app/crypto/envelope.py)), Argon2id `m=64 MiB, t=3, p=1` + `12–128` policy + dummy verify ([passwords.py](file:///home/mantra/Documents/BreachLab/backend/app/crypto/passwords.py)), `≥ 256-bit` opaque tokens / keyed SHA-256 / HMAC ([tokens.py](file:///home/mantra/Documents/BreachLab/backend/app/crypto/tokens.py)).
+    - DB/RLS layer (`backend/app/db/`) and SQLAlchemy ORM models (`backend/app/models/`).
+    - Alembic migrations `0001`–`0008` (`backend/alembic/versions/`):
+      - `0001_keys_and_users`, `0002_sessions_and_mfa_resets`, `0003_projects_and_members`, `0004_scope_and_passthrough`, `0005_authorizations` (+ evidence immutability trigger), `0006_kill_switch_and_budgets`, `0007_audit_events` (`audit_chain_head`, `_compute_audit_event_hash`, `SECURITY DEFINER` `append_audit_event` and `verify_audit_chain` owned by `audit_chain_owner`), `0008_rls_grants_and_hardening` (explicit least-privilege grants, `ENABLE` + `FORCE ROW LEVEL SECURITY` on all 9 project-owned/audit tables, direct `INSERT` on `audit_events` denied via `WITH CHECK (false)`).
+    - **Security hardening on every `SECURITY DEFINER` function:** `SET search_path = pg_catalog, pg_temp` (`pg_temp` last, no `public`), all objects schema-qualified (`pg_catalog.*`, `public.*`), `REVOKE ALL ... FROM PUBLIC`, explicit `GRANT EXECUTE` only to `app_rw, audit_append` on `append_audit_event` / `verify_audit_chain` (zero grants on `_compute_audit_event_hash` or `audit_chain_head`).
+    - Tests: [test_crypto.py](file:///home/mantra/Documents/BreachLab/backend/tests/unit/test_crypto.py) & [test_db_security.py](file:///home/mantra/Documents/BreachLab/backend/tests/integration/test_db_security.py).
+  - **Fix during Task 2:** Updated `0008_rls_grants_and_hardening.py` to revoke privileges explicitly on `migrator`-owned tables after `REVOKE ALL ON ALL TABLES` hit `permission denied for table audit_chain_head` (owned by `audit_chain_owner`, already revoked in `0007`).
+  - **Test results:**
+    - `backend/tests/integration/test_db_security.py`: `Ran 6 tests in 37.902s — OK` (includes `pg_proc` catalog check, `TEMP` denied by default + hijack resistance test with poisoned `pg_temp` and `evil_audit_shadow` objects, multi-project RLS + cross-RLS global chain & tamper detection, `FORCE RLS` on 9 tables, schema constraints + evidence immutability, primary DB chain `OK|0`).
+    - `backend/tests/unit/test_crypto.py`: `Ran 4 tests in 0.414s — OK`.
+    - `tests/infra`: `Ran 19 tests in 1.949s — OK`.
 - [ ] **Task 3** — Append-only hash-chained audit service & multi-project verifier
 - [ ] **Task 4** — Error contract, CSRF, sessions & WebSocket hub (first-frame CSRF; query-string CSRF rejected)
 - [ ] **Task 5** — Authentication, mandatory TOTP MFA, recovery codes & lockout

@@ -11,6 +11,8 @@ COPY pyproject.toml /app/pyproject.toml
 RUN pip install --no-cache-dir .
 
 COPY --chmod=0555 app/ /app/app/
+COPY --chmod=0555 alembic/ /app/alembic/
+COPY --chmod=0444 alembic.ini /app/alembic.ini
 COPY --chmod=0444 worker_main.py /app/worker_main.py
 
 USER 1000:1000

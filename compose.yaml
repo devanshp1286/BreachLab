@@ -259,6 +259,39 @@ services:
       retries: 6
       start_period: 10s
 
+  migrator:
+    profiles:
+      - migrate
+    image: breachlab-backend:phase1-task1
+    restart: "no"
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    cpus: "0.5"
+    mem_limit: 256m
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      BREACHLAB_ENV: ${BREACHLAB_ENV:-production}
+      BREACHLAB_ROLE: migrator
+      SECRETS_DIR: /run/secrets
+      POSTGRES_DB: ${POSTGRES_DB:-breachlab}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_USER: migrator
+    secrets:
+      - pg_migrator_password
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
+    networks:
+      - data_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 secrets:
   kek:
     file: ${SECRETS_DIR:-./secrets}/kek
