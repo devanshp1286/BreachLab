@@ -1,5 +1,7 @@
-"""Integration tests for Task 4: HTTP/WS CSRF & Origin, session rotation/TTLs/eviction,
-<= 5 s WS revocation close, generic error contract, and fail-closed DB/Redis outage.
+"""Integration tests for Task 4: separate named tests covering HTTP/WS CSRF & Origin,
+session rotation, idle/absolute/step-up expiry over HTTP, max-5 eviction, <= 5 s WS close
+on single and revoke-all revocation, generic errors (incl. forced unhandled 500), and
+fail-closed behavior when Redis or PostgreSQL is down.
 
 Uses an isolated temp database (`breachlab_task4_test`) and launches the real unmodified
 `create_app()` over local uvicorn inside the backend container — ZERO test-only login routes.
@@ -70,89 +72,9 @@ def _run_in_backend(python_code: str, *, db: str = TEST_DB) -> subprocess.Comple
     )
 
 
-class Task4SessionsAndWebSocketTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        _psql_super(f"DROP DATABASE IF EXISTS {TEST_DB};", db="postgres")
-        _psql_super(f"CREATE DATABASE {TEST_DB};", db="postgres")
-        _psql_super(
-            f"""
-            REVOKE ALL ON DATABASE {TEST_DB} FROM PUBLIC;
-            REVOKE ALL ON SCHEMA public FROM PUBLIC;
-            GRANT CONNECT ON DATABASE {TEST_DB} TO migrator, app_rw, audit_append;
-            GRANT USAGE, CREATE ON SCHEMA public TO migrator, audit_chain_owner;
-            GRANT USAGE ON SCHEMA public TO app_rw, audit_append;
-            """,
-            db=TEST_DB,
-        )
-        _run(
-            [
-                "docker",
-                "compose",
-                "--profile",
-                "migrate",
-                "run",
-                "--rm",
-                "-e",
-                f"POSTGRES_DB={TEST_DB}",
-                "migrator",
-                "alembic",
-                "upgrade",
-                "head",
-            ]
-        )
-
-        cls.user_a = str(uuid.uuid4())
-        cls.user_b = str(uuid.uuid4())
-        cls.admin_id = str(uuid.uuid4())
-        cls.proj_a = str(uuid.uuid4())
-        cls.proj_b = str(uuid.uuid4())
-        _psql_super(
-            f"""
-            INSERT INTO public.users (id, email, password_hash, platform_role, status) VALUES
-                ('{cls.admin_id}', 'admin@t4.local', 'h', 'admin', 'active'),
-                ('{cls.user_a}', 'alice@t4.local', 'h', 'standard', 'active'),
-                ('{cls.user_b}', 'bob@t4.local', 'h', 'standard', 'active');
-
-            INSERT INTO public.projects (id, slug, name, status, scope_hash, created_by) VALUES
-                ('{cls.proj_a}', 't4-alpha', 'T4 Alpha', 'active', repeat('a', 64), '{cls.admin_id}'),
-                ('{cls.proj_b}', 't4-bravo', 'T4 Bravo', 'active', repeat('b', 64), '{cls.admin_id}');
-
-            INSERT INTO public.project_members (project_id, user_id, role) VALUES
-                ('{cls.proj_a}', '{cls.user_a}', 'project_owner'),
-                ('{cls.proj_b}', '{cls.user_b}', 'project_owner');
-            """
-        )
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        _psql_super(
-            f"""
-            SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{TEST_DB}' AND pid <> pg_backend_pid();
-            DROP DATABASE IF EXISTS {TEST_DB};
-            """,
-            db="postgres",
-            check=False,
-        )
-
-    def test_no_test_login_route_on_running_app(self) -> None:
-        code = """
-import json
-from app.main import app
-paths = sorted({getattr(r, 'path', '') for r in app.routes})
-forbidden = [p for p in paths if 'test' in p.lower() or 'debug' in p.lower() or 'login' in p.lower()]
-assert not forbidden, f'Unexpected route(s): {forbidden}'
-print(json.dumps(paths))
-"""
-        res = _run_in_backend(code)
-        paths = json.loads(res.stdout.strip().splitlines()[-1])
-        self.assertIn("/api/v1/health", paths)
-        self.assertIn("/api/v1/me/sessions", paths)
-        self.assertIn("/ws", paths)
-
-    def test_http_csrf_origin_rotation_expiry_eviction_ws_and_fail_closed(self) -> None:
-        # Runs inside backend container against isolated TEST_DB and real Redis + uvicorn on 127.0.0.1.
-        code = f"""
+def _backend_harness(body: str) -> str:
+    """Wrap a focused test snippet with a clean test DB + live unmodified create_app() uvicorn server."""
+    return f"""
 import asyncio
 import dataclasses
 import http.client
@@ -201,288 +123,501 @@ rclient = redis.Redis(
     decode_responses=True,
 )
 test_settings = dataclasses.replace(settings, postgres_db='{TEST_DB}')
-app = create_app(settings_override=test_settings)
 
-port = 18081
-config = uvicorn.Config(app, host='127.0.0.1', port=port, log_level='error', ws='websockets')
-server = uvicorn.Server(config)
-t = threading.Thread(target=server.run, daemon=True)
-t.start()
-for _ in range(50):
-    if server.started:
-        break
-    time.sleep(0.1)
-assert server.started, 'Test uvicorn server failed to start'
+def start_server(app_obj, port_num=18081):
+    srv = uvicorn.Server(uvicorn.Config(app_obj, host='127.0.0.1', port=port_num, log_level='critical', ws='websockets'))
+    th = threading.Thread(target=srv.run, daemon=True)
+    th.start()
+    for _ in range(50):
+        if srv.started:
+            break
+        time.sleep(0.05)
+    assert srv.started, f'Test uvicorn failed on port {{port_num}}'
+    return srv, th
 
-def http_req(method, path, headers=None):
-    c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
-    c.request(method, path, headers=headers or {{}})
+def stop_server(srv, th):
+    srv.should_exit = True
+    th.join(timeout=5)
+
+def http_req(port_num, method, path, headers=None, body=None):
+    c = http.client.HTTPConnection('127.0.0.1', port_num, timeout=5)
+    c.request(method, path, body=body, headers=headers or {{}})
     r = c.getresponse()
-    body = r.read().decode('utf-8')
+    raw = r.read().decode('utf-8')
     c.close()
-    return r.status, json.loads(body)
+    return r.status, raw, json.loads(raw)
+
+def fresh_user(role='standard'):
+    uid = uuid.uuid4()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO public.users (id, email, password_hash, platform_role, status) "
+                "VALUES (:id, :email, 'h', :role, 'active')"
+            ),
+            {{'id': str(uid), 'email': f'{{uid}}@t4.local', 'role': role}},
+        )
+    return uid
 
 try:
-    user_a = uuid.UUID('{self.user_a}')
-    user_b = uuid.UUID('{self.user_b}')
-    proj_a = '{self.proj_a}'
-    proj_b = '{self.proj_b}'
-
-    # 1. Unauthenticated access -> 401 ErrorResponse.
-    st, data = http_req('GET', '/api/v1/me/sessions')
-    assert st == 401 and data['error_code'] == 'UNAUTHENTICATED' and 'request_id' in data, (st, data)
-
-    # 2. Issue real session for Alice (and verify raw token is NEVER stored in DB or Redis).
-    with engine.begin() as conn:
-        s1 = create_session(conn, rclient, user_id=user_a, platform_role='standard', state='active', salt=settings.session_hash_salt)
-        s_b = create_session(conn, rclient, user_id=user_b, platform_role='standard', state='active', salt=settings.session_hash_salt)
-        raw_db_hash = conn.execute(
-            text('SELECT token_hash FROM public.sessions WHERE id = :sid'),
-            {{'sid': str(s1.session_id)}},
-        ).scalar_one().strip()
-    assert raw_db_hash != s1.session_token and len(raw_db_hash) == 64
-    assert rclient.get('sess:' + s1.session_token) is None
-    assert rclient.get('sess:' + raw_db_hash) is not None
-
-    cookie_hdr = f'{{SESSION_COOKIE_HTTPS}}={{s1.session_token}}'
-    st, data = http_req('GET', '/api/v1/me/sessions', {{'Cookie': cookie_hdr}})
-    assert st == 200 and len(data['sessions']) == 1
-
-    # 3. HTTP CSRF & Origin enforcement.
-    # Missing CSRF token -> 403 CSRF_INVALID.
-    st, d = http_req('DELETE', f'/api/v1/me/sessions/{{s1.session_id}}', {{'Cookie': cookie_hdr, 'Origin': allowed_origin}})
-    assert st == 403 and d['error_code'] == 'CSRF_INVALID', (st, d)
-    # Wrong CSRF token -> 403 CSRF_INVALID.
-    st, d = http_req('DELETE', f'/api/v1/me/sessions/{{s1.session_id}}', {{'Cookie': cookie_hdr, 'Origin': allowed_origin, 'X-CSRF-Token': 'wrong'}})
-    assert st == 403 and d['error_code'] == 'CSRF_INVALID', (st, d)
-    # Missing Origin/Referer -> 403 CSRF_INVALID.
-    st, d = http_req('DELETE', f'/api/v1/me/sessions/{{s1.session_id}}', {{'Cookie': cookie_hdr, 'X-CSRF-Token': s1.csrf_token}})
-    assert st == 403 and d['error_code'] == 'CSRF_INVALID', (st, d)
-    # Wrong Origin -> 403 CSRF_INVALID.
-    st, d = http_req('DELETE', f'/api/v1/me/sessions/{{s1.session_id}}', {{'Cookie': cookie_hdr, 'Origin': 'https://evil.example', 'X-CSRF-Token': s1.csrf_token}})
-    assert st == 403 and d['error_code'] == 'CSRF_INVALID', (st, d)
-    # Cross-user session ID -> 404 NOT_FOUND (no enumeration).
-    st, d = http_req('DELETE', f'/api/v1/me/sessions/{{s_b.session_id}}', {{'Cookie': cookie_hdr, 'Origin': allowed_origin, 'X-CSRF-Token': s1.csrf_token}})
-    assert st == 404 and d['error_code'] == 'NOT_FOUND', (st, d)
-    # Malformed UUID -> 422 VALIDATION_ERROR (no traceback, no raw input echoed).
-    st, d = http_req('DELETE', '/api/v1/me/sessions/not-a-valid-uuid-secret', {{'Cookie': cookie_hdr, 'Origin': allowed_origin, 'X-CSRF-Token': s1.csrf_token}})
-    assert st == 422 and d['error_code'] == 'VALIDATION_ERROR'
-    assert 'Traceback' not in json.dumps(d) and 'not-a-valid-uuid-secret' not in json.dumps(d)
-
-    # 4. Session ID rotation + old token immediately invalid.
-    with engine.begin() as conn:
-        active_s1 = validate_session(conn, rclient, session_token=s1.session_token, salt=settings.session_hash_salt)
-        s_rot = rotate_session(conn, rclient, current_session=active_s1, salt=settings.session_hash_salt, mark_mfa_verified=True, mark_step_up=True)
-    assert s_rot.session_id != s1.session_id and s_rot.session_token != s1.session_token and s_rot.csrf_token != s1.csrf_token
-    st, _ = http_req('GET', '/api/v1/me/sessions', {{'Cookie': cookie_hdr}})
-    assert st == 401
-    rot_cookie = f'{{SESSION_COOKIE_HTTPS}}={{s_rot.session_token}}'
-    st, _ = http_req('GET', '/api/v1/me/sessions', {{'Cookie': rot_cookie}})
-    assert st == 200
-
-    # 5. Idle (30 min), absolute (12 h), step-up (10 min), and enrollment_only checks.
-    now = utc_now()
-    with engine.begin() as conn:
-        s_idle = create_session(conn, rclient, user_id=user_a, platform_role='standard', state='active', salt=settings.session_hash_salt, step_up_at=now - timedelta(minutes=11))
-        # Stale step-up -> 403 STEP_UP_REQUIRED.
-        a_idle = validate_session(conn, rclient, session_token=s_idle.session_token, salt=settings.session_hash_salt, now=now)
-        try:
-            require_fresh_step_up(a_idle, now=now)
-            raise AssertionError('Expected STEP_UP_REQUIRED')
-        except AppError as e:
-            assert e.status_code == 403 and e.error_code == 'STEP_UP_REQUIRED'
-        # Idle timeout (31 min).
-        try:
-            validate_session(conn, rclient, session_token=s_idle.session_token, salt=settings.session_hash_salt, now=now + timedelta(minutes=31))
-            raise AssertionError('Expected idle timeout')
-        except AppError as e:
-            assert e.status_code == 401 and e.error_code == 'SESSION_EXPIRED'
-
-        # Absolute timeout (12 h).
-        s_abs = create_session(conn, rclient, user_id=user_a, platform_role='standard', state='active', salt=settings.session_hash_salt, now=now)
-        try:
-            validate_session(conn, rclient, session_token=s_abs.session_token, salt=settings.session_hash_salt, now=now + timedelta(hours=12, seconds=1))
-            raise AssertionError('Expected absolute timeout')
-        except AppError as e:
-            assert e.status_code == 401 and e.error_code == 'SESSION_EXPIRED'
-
-        # Enrollment-only gate -> 403 MFA_REQUIRED.
-        s_enr = create_session(conn, rclient, user_id=user_a, platform_role='standard', state='enrollment_only', salt=settings.session_hash_salt)
-    st, d = http_req('GET', '/api/v1/me/sessions', {{'Cookie': f'{{SESSION_COOKIE_HTTPS}}={{s_enr.session_token}}'}})
-    assert st == 403 and d['error_code'] == 'MFA_REQUIRED', (st, d)
-
-    # 6. Max 5 concurrent sessions: 6th evicts oldest (with audit event).
-    with engine.begin() as conn:
-        revoke_all_user_sessions(conn, rclient, target_user_id=user_a, actor_user_id=user_a, actor_role='standard', reason='test_reset')
-        issued = []
-        for _ in range(6):
-            issued.append(create_session(conn, rclient, user_id=user_a, platform_role='standard', state='active', salt=settings.session_hash_salt))
-    assert issued[5].evicted_session_ids == (issued[0].session_id,)
-    # Oldest (#0) rejected with 401; #1..#5 active.
-    st, _ = http_req('GET', '/api/v1/me/sessions', {{'Cookie': f'{{SESSION_COOKIE_HTTPS}}={{issued[0].session_token}}'}})
-    assert st == 401
-    for s in issued[1:]:
-        st, _ = http_req('GET', '/api/v1/me/sessions', {{'Cookie': f'{{SESSION_COOKIE_HTTPS}}={{s.session_token}}'}})
-        assert st == 200
-    with engine.begin() as conn:
-        set_rls_context(conn, platform_role='admin')
-        ev_cnt = conn.execute(
-            text("SELECT count(*) FROM public.audit_events WHERE action = 'session.evicted' AND target_resource_id = :sid"),
-            {{'sid': str(issued[0].session_id)}},
-        ).scalar_one()
-    assert ev_cnt == 1
-
-    # 7. WebSocket tests (query-string CSRF rejected, Origin checked, first-frame CSRF, 4403 rooms, <= 5 s revoke close).
-    ws_sess = issued[5]
-    ws_headers = {{'Cookie': f'{{SESSION_COOKIE_HTTPS}}={{ws_sess.session_token}}'}}
-
-    async def run_ws_checks():
-        base_url = f'ws://127.0.0.1:{{port}}/ws'
-        # (a) Query-string CSRF forbidden.
-        for qs in ('?csrf=abc', '?csrf_token=' + ws_sess.csrf_token, '?token=xyz'):
-            try:
-                async with websockets.connect(base_url + qs, additional_headers={{**ws_headers, 'Origin': allowed_origin}}) as ws:
-                    raise AssertionError(f'WS query string {{qs}} must be rejected')
-            except InvalidHandshake:
-                pass
-        # (b) Missing Origin rejected.
-        try:
-            async with websockets.connect(base_url, additional_headers=ws_headers) as ws:
-                raise AssertionError('WS missing Origin must be rejected')
-        except InvalidHandshake:
-            pass
-        # (c) Wrong Origin rejected.
-        try:
-            async with websockets.connect(base_url, additional_headers={{**ws_headers, 'Origin': 'https://evil.example'}}) as ws:
-                raise AssertionError('WS wrong Origin must be rejected')
-        except InvalidHandshake:
-            pass
-        # (d) Wrong first-frame CSRF -> closed 4403.
-        async with websockets.connect(base_url, additional_headers={{**ws_headers, 'Origin': allowed_origin}}) as ws:
-            await ws.send(json.dumps({{'action': 'auth', 'csrf_token': 'bad'}}))
-            try:
-                await asyncio.wait_for(ws.recv(), timeout=2.0)
-                raise AssertionError('Expected 4403 close on bad CSRF')
-            except websockets.ConnectionClosed as cc:
-                assert cc.code == 4403, cc.code
-        # (e) Unauthorized room (project_b & admin:audit) -> closed 4403.
-        for bad_room in (f'project:{{proj_b}}', 'admin:audit'):
-            async with websockets.connect(base_url, additional_headers={{**ws_headers, 'Origin': allowed_origin}}) as ws:
-                await ws.send(json.dumps({{'action': 'auth', 'csrf_token': ws_sess.csrf_token}}))
-                ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
-                assert ack['type'] == 'auth.ok'
-                await ws.send(json.dumps({{'action': 'subscribe', 'channel': bad_room}}))
-                try:
-                    await asyncio.wait_for(ws.recv(), timeout=2.0)
-                    raise AssertionError(f'Expected 4403 close on {{bad_room}}')
-                except websockets.ConnectionClosed as cc:
-                    assert cc.code == 4403, cc.code
-        # (f) Authorized room + HTTP revoke closes WS in <= 5 s (code 4401).
-        async with websockets.connect(base_url, additional_headers={{**ws_headers, 'Origin': allowed_origin}}) as ws:
-            await ws.send(json.dumps({{'action': 'auth', 'csrf_token': ws_sess.csrf_token}}))
-            ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
-            assert ack['type'] == 'auth.ok'
-            await ws.send(json.dumps({{'action': 'subscribe', 'channel': f'project:{{proj_a}}'}}))
-            sub = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
-            assert sub == {{'type': 'subscribed', 'channel': f'project:{{proj_a}}'}}
-
-            t0 = time.monotonic()
-            st, _ = await asyncio.to_thread(
-                http_req,
-                'DELETE',
-                f'/api/v1/me/sessions/{{ws_sess.session_id}}',
-                {{'Cookie': ws_headers['Cookie'], 'Origin': allowed_origin, 'X-CSRF-Token': ws_sess.csrf_token}},
-            )
-            assert st == 200
-            try:
-                await asyncio.wait_for(ws.recv(), timeout=5.0)
-                raise AssertionError('Expected WS close after revocation')
-            except websockets.ConnectionClosed as cc:
-                elapsed = time.monotonic() - t0
-                assert cc.code == 4401, cc.code
-                assert elapsed <= 5.0, f'Revocation close took {{elapsed:.2f}}s (> 5s)'
-
-        # (g) Oversized WS frame (> 256 KB) -> closed 1009.
-        big_sess = issued[4]
-        async with websockets.connect(
-            base_url,
-            additional_headers={{'Cookie': f'{{SESSION_COOKIE_HTTPS}}={{big_sess.session_token}}', 'Origin': allowed_origin}},
-            max_size=1024 * 1024,
-        ) as ws:
-            await ws.send(json.dumps({{'action': 'auth', 'csrf_token': big_sess.csrf_token}}))
-            await asyncio.wait_for(ws.recv(), timeout=2.0)
-            await ws.send('x' * 300_000)
-            try:
-                await asyncio.wait_for(ws.recv(), timeout=2.0)
-                raise AssertionError('Expected 1009 close on oversized frame')
-            except websockets.ConnectionClosed as cc:
-                assert cc.code == 1009, cc.code
-
-    asyncio.run(run_ws_checks())
-
-    # 8. Fail-closed when Redis or PostgreSQL is unreachable (isolated uvicorn instances).
-    def check_outage(override_settings, port_num, cookie_val):
-        bad_app = create_app(settings_override=override_settings)
-        srv = uvicorn.Server(uvicorn.Config(bad_app, host='127.0.0.1', port=port_num, log_level='error', ws='websockets'))
-        th = threading.Thread(target=srv.run, daemon=True)
-        th.start()
-        for _ in range(40):
-            if srv.started:
-                break
-            time.sleep(0.1)
-        try:
-            c = http.client.HTTPConnection('127.0.0.1', port_num, timeout=5)
-            c.request('GET', '/api/v1/me/sessions', headers={{'Cookie': f'{{SESSION_COOKIE_HTTPS}}={{cookie_val}}'}})
-            r = c.getresponse()
-            body = json.loads(r.read().decode('utf-8'))
-            c.close()
-            assert r.status == 503 and body['error_code'] == 'SERVICE_UNAVAILABLE', (r.status, body)
-            assert 'Traceback' not in json.dumps(body) and '127.0.0.1' not in json.dumps(body)
-        finally:
-            srv.should_exit = True
-            th.join(timeout=5)
-
-    valid_tok = issued[3].session_token
-    check_outage(dataclasses.replace(test_settings, redis_port=1), 18082, valid_tok)
-    check_outage(dataclasses.replace(test_settings, postgres_port=1), 18083, valid_tok)
-
-    # 9. Unhandled exception never leaks internals or stack traces.
-    from fastapi import APIRouter
-    boom_app = create_app(settings_override=test_settings)
-    boom_router = APIRouter()
-    @boom_router.get('/_boom')
-    def _boom():
-        raise RuntimeError('SECRET_DSN=postgres://admin:pw@172.30.13.5/db')
-    boom_app.include_router(boom_router)
-    bsrv = uvicorn.Server(uvicorn.Config(boom_app, host='127.0.0.1', port=18084, log_level='critical'))
-    bt = threading.Thread(target=bsrv.run, daemon=True)
-    bt.start()
-    for _ in range(40):
-        if bsrv.started:
-            break
-        time.sleep(0.1)
-    try:
-        c = http.client.HTTPConnection('127.0.0.1', 18084, timeout=5)
-        c.request('GET', '/_boom')
-        r = c.getresponse()
-        body = r.read().decode('utf-8')
-        c.close()
-        parsed = json.loads(body)
-        assert r.status == 500 and parsed['error_code'] == 'INTERNAL_ERROR'
-        assert 'SECRET_DSN' not in body and '172.30.13.5' not in body and 'Traceback' not in body
-    finally:
-        bsrv.should_exit = True
-        bt.join(timeout=5)
-
-    print('TASK4_ALL_CHECKS_PASSED')
+{body}
 finally:
-    server.should_exit = True
-    t.join(timeout=5)
     rclient.close()
     engine.dispose()
 """
+
+
+class Task4SessionsAndWebSocketTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _psql_super(f"DROP DATABASE IF EXISTS {TEST_DB};", db="postgres")
+        _psql_super(f"CREATE DATABASE {TEST_DB};", db="postgres")
+        _psql_super(
+            f"""
+            REVOKE ALL ON DATABASE {TEST_DB} FROM PUBLIC;
+            REVOKE ALL ON SCHEMA public FROM PUBLIC;
+            GRANT CONNECT ON DATABASE {TEST_DB} TO migrator, app_rw, audit_append;
+            GRANT USAGE, CREATE ON SCHEMA public TO migrator, audit_chain_owner;
+            GRANT USAGE ON SCHEMA public TO app_rw, audit_append;
+            """,
+            db=TEST_DB,
+        )
+        _run(
+            [
+                "docker",
+                "compose",
+                "--profile",
+                "migrate",
+                "run",
+                "--rm",
+                "-e",
+                f"POSTGRES_DB={TEST_DB}",
+                "migrator",
+                "alembic",
+                "upgrade",
+                "head",
+            ]
+        )
+
+        cls.admin_id = str(uuid.uuid4())
+        cls.proj_a = str(uuid.uuid4())
+        cls.proj_b = str(uuid.uuid4())
+        _psql_super(
+            f"""
+            INSERT INTO public.users (id, email, password_hash, platform_role, status)
+            VALUES ('{cls.admin_id}', 'admin@t4.local', 'h', 'admin', 'active');
+
+            INSERT INTO public.projects (id, slug, name, status, scope_hash, created_by) VALUES
+                ('{cls.proj_a}', 't4-alpha', 'T4 Alpha', 'active', repeat('a', 64), '{cls.admin_id}'),
+                ('{cls.proj_b}', 't4-bravo', 'T4 Bravo', 'active', repeat('b', 64), '{cls.admin_id}');
+            """
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _psql_super(
+            f"""
+            SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{TEST_DB}' AND pid <> pg_backend_pid();
+            DROP DATABASE IF EXISTS {TEST_DB};
+            """,
+            db="postgres",
+            check=False,
+        )
+
+    def test_no_test_or_debug_routes_on_running_app(self) -> None:
+        code = """
+import json
+from app.main import app
+paths = sorted({getattr(r, 'path', '') for r in app.routes})
+forbidden = [p for p in paths if 'test' in p.lower() or 'debug' in p.lower() or 'mock' in p.lower()]
+assert not forbidden, f'Unexpected route(s): {forbidden}'
+print(json.dumps(paths))
+"""
         res = _run_in_backend(code)
-        self.assertIn("TASK4_ALL_CHECKS_PASSED", res.stdout)
+        paths = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertIn("/api/v1/health", paths)
+        self.assertIn("/api/v1/me/sessions", paths)
+        self.assertIn("/ws", paths)
+
+    def test_unauthenticated_and_raw_token_never_stored(self) -> None:
+        body = """
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        st, _, data = http_req(18081, 'GET', '/api/v1/me/sessions')
+        assert st == 401 and data['error_code'] == 'UNAUTHENTICATED' and 'request_id' in data, (st, data)
+
+        uid = fresh_user()
+        with engine.begin() as conn:
+            s = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+            db_hash = conn.execute(text('SELECT token_hash FROM public.sessions WHERE id = :sid'), {'sid': str(s.session_id)}).scalar_one().strip()
+        assert db_hash != s.session_token and len(db_hash) == 64
+        assert rclient.get('sess:' + s.session_token) is None
+        assert rclient.get('sess:' + db_hash) is not None
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_http_csrf_and_origin_enforcement(self) -> None:
+        body = """
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        uid = fresh_user()
+        with engine.begin() as conn:
+            s = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+        ck = f'{SESSION_COOKIE_HTTPS}={s.session_token}'
+        for hdrs in (
+            {'Cookie': ck, 'Origin': allowed_origin},
+            {'Cookie': ck, 'Origin': allowed_origin, 'X-CSRF-Token': 'wrong'},
+            {'Cookie': ck, 'X-CSRF-Token': s.csrf_token},
+            {'Cookie': ck, 'Origin': 'https://evil.example', 'X-CSRF-Token': s.csrf_token},
+        ):
+            st, _, d = http_req(18081, 'DELETE', f'/api/v1/me/sessions/{s.session_id}', hdrs)
+            assert st == 403 and d['error_code'] == 'CSRF_INVALID', (hdrs, st, d)
+        st, _, d = http_req(18081, 'DELETE', f'/api/v1/me/sessions/{s.session_id}', {'Cookie': ck, 'Origin': allowed_origin, 'X-CSRF-Token': s.csrf_token})
+        assert st == 200 and d['revoked'] is True
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_cross_user_revoke_404_and_validation_sanitized(self) -> None:
+        body = """
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        ua, ub = fresh_user(), fresh_user()
+        with engine.begin() as conn:
+            sa = create_session(conn, rclient, user_id=ua, platform_role='standard', state='active', salt=settings.session_hash_salt)
+            sb = create_session(conn, rclient, user_id=ub, platform_role='standard', state='active', salt=settings.session_hash_salt)
+        hdrs = {'Cookie': f'{SESSION_COOKIE_HTTPS}={sa.session_token}', 'Origin': allowed_origin, 'X-CSRF-Token': sa.csrf_token}
+        st, _, d = http_req(18081, 'DELETE', f'/api/v1/me/sessions/{sb.session_id}', hdrs)
+        assert st == 404 and d['error_code'] == 'NOT_FOUND', (st, d)
+        st, raw, d = http_req(18081, 'DELETE', '/api/v1/me/sessions/not-a-valid-uuid-secret', hdrs)
+        assert st == 422 and d['error_code'] == 'VALIDATION_ERROR'
+        assert 'Traceback' not in raw and 'not-a-valid-uuid-secret' not in raw
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_session_id_rotation_invalidates_old_cookie(self) -> None:
+        body = """
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        uid = fresh_user()
+        with engine.begin() as conn:
+            s1 = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+            active = validate_session(conn, rclient, session_token=s1.session_token, salt=settings.session_hash_salt)
+            s2 = rotate_session(conn, rclient, current_session=active, salt=settings.session_hash_salt, mark_mfa_verified=True, mark_step_up=True)
+        assert s2.session_id != s1.session_id and s2.session_token != s1.session_token and s2.csrf_token != s1.csrf_token
+        st1, _, _ = http_req(18081, 'GET', '/api/v1/me/sessions', {'Cookie': f'{SESSION_COOKIE_HTTPS}={s1.session_token}'})
+        st2, _, _ = http_req(18081, 'GET', '/api/v1/me/sessions', {'Cookie': f'{SESSION_COOKIE_HTTPS}={s2.session_token}'})
+        assert st1 == 401 and st2 == 200
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_idle_expiry_30min_over_http(self) -> None:
+        body = """
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        uid = fresh_user()
+        with engine.begin() as conn:
+            s = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+            # Backdate last_seen_at in PostgreSQL by 31 min to test real HTTP idle timeout enforcement.
+            conn.execute(
+                text("UPDATE public.sessions SET last_seen_at = now() - interval '31 minutes' WHERE id = :sid"),
+                {'sid': str(s.session_id)},
+            )
+        st, _, d = http_req(18081, 'GET', '/api/v1/me/sessions', {'Cookie': f'{SESSION_COOKIE_HTTPS}={s.session_token}'})
+        assert st == 401 and d['error_code'] == 'SESSION_EXPIRED', (st, d)
+        with engine.begin() as conn:
+            reason = conn.execute(text('SELECT revoke_reason FROM public.sessions WHERE id = :sid'), {'sid': str(s.session_id)}).scalar_one()
+        assert reason == 'idle_timeout', reason
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_absolute_expiry_12h_over_http(self) -> None:
+        body = """
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        uid = fresh_user()
+        with engine.begin() as conn:
+            s = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+            # Backdate expires_at past now to test real HTTP absolute timeout enforcement.
+            conn.execute(
+                text("UPDATE public.sessions SET expires_at = now() - interval '1 second' WHERE id = :sid"),
+                {'sid': str(s.session_id)},
+            )
+        st, _, d = http_req(18081, 'GET', '/api/v1/me/sessions', {'Cookie': f'{SESSION_COOKIE_HTTPS}={s.session_token}'})
+        assert st == 401 and d['error_code'] == 'SESSION_EXPIRED', (st, d)
+        with engine.begin() as conn:
+            reason = conn.execute(text('SELECT revoke_reason FROM public.sessions WHERE id = :sid'), {'sid': str(s.session_id)}).scalar_one()
+        assert reason == 'absolute_timeout', reason
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_step_up_expiry_10min_and_enrollment_only_gate(self) -> None:
+        body = """
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        uid = fresh_user()
+        now = utc_now()
+        with engine.begin() as conn:
+            s_stale = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt, step_up_at=now - timedelta(minutes=11))
+            active = validate_session(conn, rclient, session_token=s_stale.session_token, salt=settings.session_hash_salt, now=now)
+            try:
+                require_fresh_step_up(active, now=now)
+                raise AssertionError('Expected STEP_UP_REQUIRED')
+            except AppError as e:
+                assert e.status_code == 403 and e.error_code == 'STEP_UP_REQUIRED'
+
+            s_enr = create_session(conn, rclient, user_id=uid, platform_role='standard', state='enrollment_only', salt=settings.session_hash_salt)
+        st, _, d = http_req(18081, 'GET', '/api/v1/me/sessions', {'Cookie': f'{SESSION_COOKIE_HTTPS}={s_enr.session_token}'})
+        assert st == 403 and d['error_code'] == 'MFA_REQUIRED', (st, d)
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_max_5_concurrent_sessions_evicts_oldest_with_audit(self) -> None:
+        body = """
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        uid = fresh_user()
+        with engine.begin() as conn:
+            issued = [
+                create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+                for _ in range(6)
+            ]
+        assert issued[5].evicted_session_ids == (issued[0].session_id,)
+        st0, _, _ = http_req(18081, 'GET', '/api/v1/me/sessions', {'Cookie': f'{SESSION_COOKIE_HTTPS}={issued[0].session_token}'})
+        assert st0 == 401
+        for s in issued[1:]:
+            st, _, _ = http_req(18081, 'GET', '/api/v1/me/sessions', {'Cookie': f'{SESSION_COOKIE_HTTPS}={s.session_token}'})
+            assert st == 200
+        with engine.begin() as conn:
+            set_rls_context(conn, platform_role='admin')
+            cnt = conn.execute(
+                text("SELECT count(*) FROM public.audit_events WHERE action = 'session.evicted' AND target_resource_id = :sid"),
+                {'sid': str(issued[0].session_id)},
+            ).scalar_one()
+        assert cnt == 1
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_ws_rejects_query_string_csrf_and_bad_origin(self) -> None:
+        body = """
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        uid = fresh_user()
+        with engine.begin() as conn:
+            s = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+        ws_hdr = {'Cookie': f'{SESSION_COOKIE_HTTPS}={s.session_token}'}
+
+        async def run():
+            url = 'ws://127.0.0.1:18081/ws'
+            for qs in ('?csrf=abc', '?csrf_token=' + s.csrf_token, '?token=xyz'):
+                try:
+                    async with websockets.connect(url + qs, additional_headers={**ws_hdr, 'Origin': allowed_origin}):
+                        raise AssertionError(f'query param {qs} must be rejected')
+                except InvalidHandshake:
+                    pass
+            for bad_hdrs in (ws_hdr, {**ws_hdr, 'Origin': 'https://evil.example'}):
+                try:
+                    async with websockets.connect(url, additional_headers=bad_hdrs):
+                        raise AssertionError('missing/wrong Origin must be rejected')
+                except InvalidHandshake:
+                    pass
+
+        asyncio.run(run())
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_ws_first_frame_csrf_room_auth_and_oversized_frame(self) -> None:
+        body = f"""
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        uid = fresh_user()
+        with engine.begin() as conn:
+            set_rls_context(conn, platform_role='admin')
+            conn.execute(
+                text("INSERT INTO public.project_members (project_id, user_id, role) VALUES ('{self.proj_a}', :uid, 'project_owner')"),
+                {{'uid': str(uid)}},
+            )
+            s = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+        hdrs = {{'Cookie': f'{{SESSION_COOKIE_HTTPS}}={{s.session_token}}', 'Origin': allowed_origin}}
+
+        async def run():
+            url = 'ws://127.0.0.1:18081/ws'
+            # Wrong first-frame CSRF -> 4403.
+            async with websockets.connect(url, additional_headers=hdrs) as ws:
+                await ws.send(json.dumps({{'action': 'auth', 'csrf_token': 'bad'}}))
+                try:
+                    await asyncio.wait_for(ws.recv(), timeout=2.0)
+                    raise AssertionError('expected 4403')
+                except websockets.ConnectionClosed as cc:
+                    assert cc.code == 4403, cc.code
+            # Unauthorized room -> 4403.
+            for room in ('project:{self.proj_b}', 'admin:audit'):
+                async with websockets.connect(url, additional_headers=hdrs) as ws:
+                    await ws.send(json.dumps({{'action': 'auth', 'csrf_token': s.csrf_token}}))
+                    assert json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))['type'] == 'auth.ok'
+                    await ws.send(json.dumps({{'action': 'subscribe', 'channel': room}}))
+                    try:
+                        await asyncio.wait_for(ws.recv(), timeout=2.0)
+                        raise AssertionError(f'expected 4403 for {{room}}')
+                    except websockets.ConnectionClosed as cc:
+                        assert cc.code == 4403, cc.code
+            # Oversized frame (> 256 KB) -> 1009.
+            async with websockets.connect(url, additional_headers=hdrs, max_size=1024 * 1024) as ws:
+                await ws.send(json.dumps({{'action': 'auth', 'csrf_token': s.csrf_token}}))
+                await asyncio.wait_for(ws.recv(), timeout=2.0)
+                await ws.send('x' * 300_000)
+                try:
+                    await asyncio.wait_for(ws.recv(), timeout=2.0)
+                    raise AssertionError('expected 1009')
+                except websockets.ConnectionClosed as cc:
+                    assert cc.code == 1009, cc.code
+
+        asyncio.run(run())
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_ws_closes_within_5s_on_single_and_revoke_all(self) -> None:
+        body = f"""
+    srv, th = start_server(create_app(settings_override=test_settings), 18081)
+    try:
+        uid = fresh_user()
+        with engine.begin() as conn:
+            set_rls_context(conn, platform_role='admin')
+            conn.execute(
+                text("INSERT INTO public.project_members (project_id, user_id, role) VALUES ('{self.proj_a}', :uid, 'project_owner')"),
+                {{'uid': str(uid)}},
+            )
+            s1 = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+            s2 = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+
+        async def run():
+            url = 'ws://127.0.0.1:18081/ws'
+            # Single-session revoke closes WS <= 5 s.
+            h1 = {{'Cookie': f'{{SESSION_COOKIE_HTTPS}}={{s1.session_token}}', 'Origin': allowed_origin}}
+            async with websockets.connect(url, additional_headers=h1) as ws1:
+                await ws1.send(json.dumps({{'action': 'auth', 'csrf_token': s1.csrf_token}}))
+                await asyncio.wait_for(ws1.recv(), timeout=2.0)
+                await ws1.send(json.dumps({{'action': 'subscribe', 'channel': 'project:{self.proj_a}'}}))
+                assert json.loads(await asyncio.wait_for(ws1.recv(), timeout=2.0))['type'] == 'subscribed'
+
+                t0 = time.monotonic()
+                st, _, _ = await asyncio.to_thread(
+                    http_req, 18081, 'DELETE', f'/api/v1/me/sessions/{{s1.session_id}}',
+                    {{**h1, 'X-CSRF-Token': s1.csrf_token}},
+                )
+                assert st == 200
+                try:
+                    await asyncio.wait_for(ws1.recv(), timeout=5.0)
+                    raise AssertionError('expected ws1 close')
+                except websockets.ConnectionClosed as cc:
+                    elapsed1 = time.monotonic() - t0
+                    assert cc.code == 4401 and elapsed1 <= 5.0, (cc.code, elapsed1)
+
+            # Revoke-all closes active WS <= 5 s.
+            h2 = {{'Cookie': f'{{SESSION_COOKIE_HTTPS}}={{s2.session_token}}', 'Origin': allowed_origin}}
+            async with websockets.connect(url, additional_headers=h2) as ws2:
+                await ws2.send(json.dumps({{'action': 'auth', 'csrf_token': s2.csrf_token}}))
+                await asyncio.wait_for(ws2.recv(), timeout=2.0)
+                t0 = time.monotonic()
+                st, _, _ = await asyncio.to_thread(
+                    http_req, 18081, 'POST', '/api/v1/me/sessions/revoke-all',
+                    {{**h2, 'X-CSRF-Token': s2.csrf_token}},
+                )
+                assert st == 200
+                try:
+                    await asyncio.wait_for(ws2.recv(), timeout=5.0)
+                    raise AssertionError('expected ws2 close')
+                except websockets.ConnectionClosed as cc:
+                    elapsed2 = time.monotonic() - t0
+                    assert cc.code == 4401 and elapsed2 <= 5.0, (cc.code, elapsed2)
+            print(f'PASS elapsed1={{elapsed1:.3f}}s elapsed2={{elapsed2:.3f}}s')
+
+        asyncio.run(run())
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_fail_closed_503_when_redis_or_db_down(self) -> None:
+        body = """
+    uid = fresh_user()
+    with engine.begin() as conn:
+        s = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+    hdrs = {'Cookie': f'{SESSION_COOKIE_HTTPS}={s.session_token}'}
+
+    for override, p in (
+        (dataclasses.replace(test_settings, redis_port=1), 18082),
+        (dataclasses.replace(test_settings, postgres_port=1), 18083),
+    ):
+        srv, th = start_server(create_app(settings_override=override), p)
+        try:
+            st, raw, d = http_req(p, 'GET', '/api/v1/me/sessions', hdrs)
+            assert st == 503 and d['error_code'] == 'SERVICE_UNAVAILABLE', (st, d)
+            assert 'Traceback' not in raw and '127.0.0.1' not in raw
+            # WebSocket must also refuse when Redis/DB is unreachable.
+            async def check_ws():
+                try:
+                    async with websockets.connect(f'ws://127.0.0.1:{p}/ws', additional_headers={**hdrs, 'Origin': allowed_origin}):
+                        raise AssertionError('WS must fail closed during outage')
+                except (InvalidHandshake, websockets.ConnectionClosed):
+                    pass
+            asyncio.run(check_ws())
+        finally:
+            stop_server(srv, th)
+    print('PASS')
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
+    def test_forced_unhandled_error_exposes_no_stack_trace_or_internals(self) -> None:
+        body = """
+    from fastapi import APIRouter
+    boom_app = create_app(settings_override=test_settings)
+    boom_router = APIRouter()
+    @boom_router.get('/_forced_boom')
+    def _forced_boom():
+        raise RuntimeError('SECRET_DSN=postgres://admin:pw@172.30.13.5/breachlab')
+    boom_app.include_router(boom_router)
+
+    srv, th = start_server(boom_app, 18084)
+    try:
+        st, raw, d = http_req(18084, 'GET', '/_forced_boom')
+        assert st == 500 and d['error_code'] == 'INTERNAL_ERROR' and 'request_id' in d
+        for leaked in ('SECRET_DSN', '172.30.13.5', 'Traceback', '/app/', 'RuntimeError'):
+            assert leaked not in raw, f'Leaked {leaked} in {raw}'
+        print('PASS')
+    finally:
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
 
 
 if __name__ == "__main__":

@@ -95,14 +95,19 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     def _validate():
         with engine.begin() as conn:
-            return validate_session(
-                conn,
-                rclient,
-                session_token=raw_token,
-                salt=settings.session_hash_salt,
-                require_state="active",
-                touch=False,
-            )
+            try:
+                return validate_session(
+                    conn,
+                    rclient,
+                    session_token=raw_token,
+                    salt=settings.session_hash_salt,
+                    require_state="active",
+                    touch=False,
+                )
+            except AppError as exc:
+                if exc.error_code == "SESSION_EXPIRED":
+                    conn.commit()
+                raise
 
     try:
         session = await asyncio.to_thread(_validate)

@@ -62,7 +62,21 @@
     - Task 3 DB integration (`test_audit_service_db.py`): `Ran 4 tests in 18.460s — OK`.
     - Task 2 DB security (`test_db_security.py`): `Ran 6 tests in 34.740s — OK`.
     - Task 1 infra & config (`tests/infra`): `Ran 19 tests in 1.892s — OK`.
-- [ ] **Task 5** — Authentication, mandatory TOTP MFA, recovery codes & lockout
+    - **Task 4 follow-up split & bug fix:** Split the monolithic integration test in [test_sessions_ws.py](file:///home/mantra/Documents/BreachLab/backend/tests/integration/test_sessions_ws.py) into `14` separate named tests (adding real HTTP backdated idle/absolute expiry checks and `revoke-all` WS closure within `≤ 5 s`, plus a dedicated forced unhandled-`500` check). Splitting caught a real bug: when `validate_session(...)` raised `SESSION_EXPIRED` inside `engine.begin()`, SQLAlchemy rolled back the `UPDATE public.sessions SET revoked_at = ..., revoke_reason = ...` write. Fixed [deps.py](file:///home/mantra/Documents/BreachLab/backend/app/api/deps.py) and [ws.py](file:///home/mantra/Documents/BreachLab/backend/app/api/v1/ws.py) to commit on `SESSION_EXPIRED` before re-raising.
+- [x] **Task 5 — Authentication, mandatory TOTP MFA, recovery codes & lockout**
+  - **Built:**
+    - [totp.py](file:///home/mantra/Documents/BreachLab/backend/app/crypto/totp.py) (stdlib RFC 6238 TOTP `±1` step skew with constant-time compare, `otpauth://` URI builder, `10` single-use `80-bit` Base32 recovery codes).
+    - [auth.py (service)](file:///home/mantra/Documents/BreachLab/backend/app/services/auth.py): Password login with `dummy_verify` timing mitigation, identical generic `401 INVALID_CREDENTIALS` for unknown user / wrong password / inactive / locked, Redis per-IP rate limiting, parallel-safe `SELECT ... FOR UPDATE` progressive lockout (`5` failures → `15 min` doubling up to `24 h`, committed before raising `401`), global DEK-encrypted TOTP secret (AAD-bound), atomic `FOR UPDATE` TOTP replay blocking (serializes simultaneous requests), atomic single-use recovery code consumption (`low_recovery_codes_warning` at `≤ 2`), session rotation on MFA/step-up/password-change, and zero passwords/codes/secrets logged or audited.
+    - [auth.py (API)](file:///home/mantra/Documents/BreachLab/backend/app/api/v1/auth.py), [deps.py](file:///home/mantra/Documents/BreachLab/backend/app/api/deps.py) & [main.py](file:///home/mantra/Documents/BreachLab/backend/app/main.py): `/api/v1/auth/login`, `/mfa/enroll/begin`, `/mfa/enroll/confirm`, `/mfa/verify`, `/step-up`, `/logout`, `/password/change`, `/recovery-codes/regenerate`, and `/api/v1/me` — strictly gating `enrollment_only` and `mfa_pending` away from all other routes and `/ws`.
+    - [create_admin.py](file:///home/mantra/Documents/BreachLab/backend/app/cli/create_admin.py): Console-only first-Admin bootstrap CLI (`getpass` or `--password-stdin`, no default password, no `--password` argv flag, uses `os.uname().nodename` instead of `socket`, refuses if an active Admin already exists, writes `auth.bootstrap_admin_created` transactionally).
+    - Tests: [test_totp.py](file:///home/mantra/Documents/BreachLab/backend/tests/unit/test_totp.py) & [test_auth_mfa.py](file:///home/mantra/Documents/BreachLab/backend/tests/integration/test_auth_mfa.py).
+  - **Test results (`66/66` passing):**
+    - Unit (`test_totp`, `test_sessions_errors`, `test_audit_service`, `test_crypto`): `Ran 16 tests in 0.417s — OK`.
+    - Task 4 split integration (`test_sessions_ws.py`): `Ran 14 tests in 30.126s — OK`.
+    - Task 5 integration (`test_auth_mfa.py`): `Ran 7 tests in 33.703s — OK`.
+    - Task 3 DB integration (`test_audit_service_db.py`): `Ran 4 tests in 18.048s — OK`.
+    - Task 2 DB security (`test_db_security.py`): `Ran 6 tests in 33.528s — OK`.
+    - Task 1 infra & config (`tests/infra`): `Ran 19 tests in 1.901s — OK`.
 - [ ] **Task 6** — Admin user management, dual-control MFA reset & offline CLI (`--break-glass`)
 - [ ] **Task 7** — Projects, memberships, RBAC matrix & legal hold
 - [ ] **Task 8** — Proxy credentials & kill-switch hooks
