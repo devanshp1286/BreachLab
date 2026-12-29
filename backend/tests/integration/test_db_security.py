@@ -648,13 +648,23 @@ class Task2DatabaseSecurityTests(unittest.TestCase):
             self.assertNotEqual(_psql_role("app_rw", "pg_app_rw_password", stmt, check=False).returncode, 0)
 
     def test_primary_database_migrated_and_chain_ok(self) -> None:
+        # Strictly read-only checks: never modify or delete primary database data.
+        ver = _psql_super(
+            "SELECT version_num FROM public.alembic_version;",
+            db="breachlab",
+        )
+        self.assertEqual(ver.stdout.strip(), "0010")
+
         res = _psql_role(
             "app_rw",
             "pg_app_rw_password",
             "SELECT integrity_status, checked_count FROM public.verify_audit_chain();",
             db="breachlab",
         )
-        self.assertEqual(res.stdout.strip(), "OK|0")
+        parts = res.stdout.strip().split("|")
+        self.assertEqual(len(parts), 2, f"Unexpected verify_audit_chain output: {res.stdout!r}")
+        self.assertEqual(parts[0], "OK")
+        self.assertGreaterEqual(int(parts[1]), 0)
 
 
 if __name__ == "__main__":

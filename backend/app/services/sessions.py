@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -103,6 +105,25 @@ def clear_session_cookie(response: Response, *, dev_allow_insecure_localhost: bo
 
 def _redis_session_key(token_hash: str) -> str:
     return f"sess:{token_hash}"
+
+
+def derive_session_csrf_token(session_id: uuid.UUID, token_hash: str, salt: bytes) -> str:
+    """Derive a deterministic 256-bit CSRF token bound to a specific session_id and token_hash.
+
+    Keeping CSRF deterministic per session instance ensures reloading one tab returns the exact
+    same in-memory CSRF token without invalidating other tabs or storing tokens in browser storage.
+    Every create_session() / rotate_session() generates a fresh session_id and token_hash, so
+    both session and CSRF rotate on login, MFA enrollment/verification, step-up, and password change.
+    """
+    clean_hash = token_hash.strip().lower()
+    if not clean_hash or not salt:
+        raise ValueError("token_hash and salt must be non-empty.")
+    mac = hmac.new(
+        salt,
+        f"bl-csrf-v1|{session_id}|{clean_hash}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    return base64.urlsafe_b64encode(mac).rstrip(b"=").decode("ascii")
 
 
 def _redis_ttl_seconds(expires_at: datetime, now: datetime) -> int:
@@ -300,8 +321,8 @@ def create_session(
 
     session_id = uuid.uuid4()
     session_token = generate_opaque_token(32)
-    csrf_token = generate_opaque_token(32)
     token_hash = hash_token(session_token, salt)
+    csrf_token = derive_session_csrf_token(session_id, token_hash, salt)
     csrf_token_hash = hash_token(csrf_token, salt)
 
     conn.execute(
@@ -415,8 +436,8 @@ def rotate_session(
 
     new_id = uuid.uuid4()
     new_token = generate_opaque_token(32)
-    new_csrf = generate_opaque_token(32)
     new_token_hash = hash_token(new_token, salt)
+    new_csrf = derive_session_csrf_token(new_id, new_token_hash, salt)
     new_csrf_hash = hash_token(new_csrf, salt)
     new_expires_at = current + ABSOLUTE_TIMEOUT
 
@@ -513,6 +534,52 @@ def rotate_session(
         state=state,
         expires_at=new_expires_at,
     )
+
+
+def issue_fresh_csrf_for_session(
+    conn: Connection,
+    rclient: redis.Redis,
+    *,
+    current_session: ActiveSession,
+    salt: bytes,
+    now: datetime | None = None,
+) -> str:
+    """Return the session-bound in-memory CSRF token on same-origin full page reload.
+
+    Does not overwrite DB/Redis when the session already uses the deterministic derived token,
+    so reloading one tab never invalidates CSRF-protected mutations in another open tab.
+    """
+    derived = derive_session_csrf_token(current_session.session_id, current_session.token_hash, salt)
+    derived_hash = hash_token(derived, salt)
+    if hmac.compare_digest(derived_hash, current_session.csrf_token_hash.strip().lower()):
+        return derived
+
+    # One-time upgrade path for any pre-fix session row created with a random CSRF token.
+    current = now or utc_now()
+    conn.execute(
+        text(
+            """
+            UPDATE public.sessions
+               SET csrf_token_hash = CAST(:csrf_hash AS pg_catalog.bpchar)
+             WHERE id = CAST(:sid AS pg_catalog.uuid)
+               AND revoked_at IS NULL
+            """
+        ),
+        {"csrf_hash": derived_hash, "sid": str(current_session.session_id)},
+    )
+    _cache_session(
+        rclient,
+        session_id=current_session.session_id,
+        token_hash=current_session.token_hash,
+        user_id=current_session.user_id,
+        csrf_token_hash=derived_hash,
+        state=current_session.state,
+        platform_role=current_session.platform_role,
+        expires_at=current_session.expires_at,
+        last_seen_at=current_session.last_seen_at,
+        now=current,
+    )
+    return derived
 
 
 def validate_session(

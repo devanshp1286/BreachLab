@@ -157,8 +157,8 @@ services:
 
   backend:
     build:
-      context: ./backend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: backend/Dockerfile
     image: breachlab-backend:phase1-task1
     restart: unless-stopped
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
@@ -185,6 +185,10 @@ services:
       REDIS_USERNAME: ${REDIS_USERNAME:-breachlab_app}
       PLATFORM_SELF_HOSTS: ${PLATFORM_SELF_HOSTS:-localhost,127.0.0.1}
       PLATFORM_RESERVED_CIDRS: ${PLATFORM_RESERVED_CIDRS:-172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.14.0/24}
+      EVIDENCE_STORAGE_DIR: /var/lib/breachlab/evidence
+      ALLOW_SINGLE_APPROVER_SELF_APPROVAL: ${ALLOW_SINGLE_APPROVER_SELF_APPROVAL:-false}
+    volumes:
+      - ${EVIDENCE_DIR:-./evidence}:/var/lib/breachlab/evidence
     secrets:
       - kek
       - audit_hmac_key
@@ -320,22 +324,22 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.30.10.0/24
+        - subnet: ${EDGE_SUBNET:-172.30.10.0/24}
   proxy_internal_net:
     driver: bridge
     internal: true
     ipam:
       config:
-        - subnet: 172.30.11.0/24
+        - subnet: ${PROXY_INTERNAL_SUBNET:-172.30.11.0/24}
   app_internal_net:
     driver: bridge
     internal: true
     ipam:
       config:
-        - subnet: 172.30.12.0/24
+        - subnet: ${APP_INTERNAL_SUBNET:-172.30.12.0/24}
   data_net:
     driver: bridge
     internal: true
     ipam:
       config:
-        - subnet: 172.30.13.0/24
+        - subnet: ${DATA_SUBNET:-172.30.13.0/24}

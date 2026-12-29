@@ -1,0 +1,18 @@
+# Default-deny Docker build context so secrets, data dirs, .env, and .git are never sent.
+*
+!backend/
+!backend/pyproject.toml
+!backend/app/
+!backend/app/**
+!backend/alembic/
+!backend/alembic/**
+!backend/alembic.ini
+!backend/worker_main.py
+!packages/
+!packages/egress_guard/
+!packages/egress_guard/pyproject.toml
+!packages/egress_guard/src/
+!packages/egress_guard/src/**
+**/__pycache__/
+**/*.pyc
+**/*.pyo

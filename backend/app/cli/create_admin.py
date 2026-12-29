@@ -25,13 +25,13 @@ from app.crypto.passwords import PasswordPolicyError, hash_password, validate_pa
 from app.db.session import DatabaseConfig, build_engine
 from app.services.audit import AuditEventInput, AuditWriteError, append_audit_event
 
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+\Z")
 
 
 def create_first_admin(engine: Engine, *, email: str, password: str, os_user: str | None = None) -> uuid.UUID:
     """Create the initial Admin user iff zero active Admins exist; rolls back if audit fails."""
     norm_email = email.strip().lower()
-    if len(norm_email) > 254 or not _EMAIL_RE.match(norm_email):
+    if len(norm_email) > 254 or not _EMAIL_RE.fullmatch(norm_email):
         raise ValueError("Invalid email address.")
     validate_password_policy(password)
 

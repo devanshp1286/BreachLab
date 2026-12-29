@@ -597,6 +597,57 @@ print(json.dumps(paths))
 """
         self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
 
+    def test_csrf_derivation_uses_server_only_secret_not_in_db_or_redis(self) -> None:
+        body = """
+    import base64
+    from app.services.sessions import derive_session_csrf_token, verify_csrf_token
+
+    uid = fresh_user()
+    with engine.begin() as conn:
+        s = create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt)
+        cols = conn.execute(text(
+            "SELECT table_name, column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND (column_name ILIKE '%salt%' OR column_name = 'csrf_token')"
+        )).all()
+        assert cols == [], f'Unexpected DB column storing salt or raw csrf_token: {cols}'
+
+        row = conn.execute(text(
+            "SELECT id::text, token_hash, csrf_token_hash FROM public.sessions WHERE id = CAST(:sid AS pg_catalog.uuid)"
+        ), {'sid': str(s.session_id)}).one()
+        key_rows = conn.execute(text("SELECT wrapped_dek FROM public.encryption_keys")).all()
+
+    salt_b64 = base64.b64encode(settings.session_hash_salt).decode('ascii')
+    salt_hex = settings.session_hash_salt.hex()
+    row_dump = '|'.join(str(x) for x in row)
+    for forbidden in (s.csrf_token, salt_b64, salt_hex):
+        assert forbidden not in row_dump, 'Secret or raw CSRF leaked in sessions row'
+    for kr in key_rows:
+        assert settings.session_hash_salt not in bytes(kr.wrapped_dek), 'Salt found in encryption_keys'
+
+    cached = rclient.get(f'sess:{s.token_hash}')
+    assert cached is not None
+    assert s.csrf_token_hash in cached
+    for forbidden in (s.csrf_token, salt_b64, salt_hex):
+        assert forbidden not in cached, 'Secret or raw CSRF leaked in Redis session cache'
+
+    # Knowing the full DB row cannot reproduce or validate CSRF without the server-only secret.
+    wrong_salt = bytes([b ^ 0xFF for b in settings.session_hash_salt])
+    forged = derive_session_csrf_token(s.session_id, s.token_hash, wrong_salt)
+    assert forged != s.csrf_token
+    try:
+        verify_csrf_token(presented_token=forged, expected_csrf_hash=s.csrf_token_hash, salt=settings.session_hash_salt)
+        raise AssertionError('Forged CSRF derived with wrong salt must fail')
+    except AppError as exc:
+        assert exc.status_code == 403 and exc.error_code == 'CSRF_INVALID'
+
+    # Same server-only secret deterministically reproduces the session-bound token (for multi-tab reload).
+    rederived = derive_session_csrf_token(s.session_id, s.token_hash, settings.session_hash_salt)
+    assert rederived == s.csrf_token
+    verify_csrf_token(presented_token=rederived, expected_csrf_hash=s.csrf_token_hash, salt=settings.session_hash_salt)
+    print('PASS')
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
     def test_forced_unhandled_error_exposes_no_stack_trace_or_internals(self) -> None:
         body = """
     from fastapi import APIRouter

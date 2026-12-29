@@ -14,7 +14,12 @@ import redis.asyncio as aioredis
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.api.v1.admin import router as admin_router
+from app.api.v1.audit import project_audit_router, router as audit_router
 from app.api.v1.auth import auth_router, me_router
+from app.api.v1.authorizations import router as authorizations_router
+from app.api.v1.projects import router as projects_router
+from app.api.v1.scope import admin_lab_router, router as scope_router
 from app.api.v1.sessions import router as sessions_router
 from app.api.v1.ws import router as ws_router
 from app.config import Settings
@@ -157,8 +162,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
         return resp
 
+    app.include_router(admin_lab_router)
+    app.include_router(admin_router)
+    app.include_router(audit_router)
     app.include_router(auth_router)
+    app.include_router(authorizations_router)
     app.include_router(me_router)
+    app.include_router(project_audit_router)
+    app.include_router(projects_router)
+    app.include_router(scope_router)
     app.include_router(sessions_router)
     app.include_router(ws_router)
     return app

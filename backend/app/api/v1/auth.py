@@ -35,6 +35,7 @@ from app.services.sessions import (
     ActiveSession,
     clear_session_cookie,
     cookie_name,
+    issue_fresh_csrf_for_session,
     revoke_session,
     set_session_cookie,
     validate_session,
@@ -67,6 +68,48 @@ class PasswordChangeRequest(BaseModel):
 
 def _client_ip(request: Request) -> str | None:
     return request.client.host if request.client else None
+
+
+@auth_router.get("/session")
+def get_auth_session(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    engine: Engine = Depends(get_db_engine),
+    rclient: redis.Redis = Depends(get_redis_sync),
+) -> dict[str, object]:
+    """Return current session state and a fresh in-memory CSRF token on same-origin reload."""
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+        raise AppError(403, "CSRF_INVALID", "Cross-site session bootstrap request blocked.")
+    verify_origin(
+        origin_header=request.headers.get("origin"),
+        referer_header=request.headers.get("referer"),
+        allowed_origins=settings.allowed_origins,
+        require_origin_header=False,
+    )
+    cname = cookie_name(dev_allow_insecure_localhost=settings.dev_allow_insecure_localhost)
+    raw_token = request.cookies.get(cname)
+    with engine.begin() as conn:
+        try:
+            session = validate_session(
+                conn,
+                rclient,
+                session_token=raw_token,
+                salt=settings.session_hash_salt,
+                require_state="",
+                touch=False,
+            )
+        except AppError as exc:
+            if exc.error_code == "SESSION_EXPIRED":
+                conn.commit()
+            raise
+        csrf_token = issue_fresh_csrf_for_session(
+            conn,
+            rclient,
+            current_session=session,
+            salt=settings.session_hash_salt,
+        )
+    return {"state": session.state, "csrf_token": csrf_token}
 
 
 @auth_router.post("/login")

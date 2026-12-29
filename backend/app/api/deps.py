@@ -137,3 +137,29 @@ def require_csrf_for_state(required_state: str) -> Callable[..., ActiveSession]:
 def require_step_up(session: ActiveSession = Depends(require_csrf)) -> ActiveSession:
     require_fresh_step_up(session)
     return session
+
+
+def require_admin(session: ActiveSession = Depends(require_active_session)) -> ActiveSession:
+    if session.platform_role != "admin":
+        raise AppError(403, "FORBIDDEN", "Administrator access is required.")
+    return session
+
+
+def require_admin_step_up(session: ActiveSession = Depends(require_csrf)) -> ActiveSession:
+    if session.platform_role != "admin":
+        raise AppError(403, "FORBIDDEN", "Administrator access is required.")
+    require_fresh_step_up(session)
+    return session
+
+
+def require_admin_or_auditor(session: ActiveSession = Depends(require_active_session)) -> ActiveSession:
+    if session.platform_role not in {"admin", "auditor"}:
+        raise AppError(403, "FORBIDDEN", "Administrator or Auditor access is required.")
+    return session
+
+
+def require_admin_or_auditor_step_up(session: ActiveSession = Depends(require_csrf)) -> ActiveSession:
+    if session.platform_role not in {"admin", "auditor"}:
+        raise AppError(403, "FORBIDDEN", "Administrator or Auditor access is required.")
+    require_fresh_step_up(session)
+    return session

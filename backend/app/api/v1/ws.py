@@ -40,9 +40,25 @@ def _can_join_room(engine, *, user_id: uuid.UUID, platform_role: str, channel: s
         pid = uuid.UUID(raw_pid)
     except ValueError:
         return False
-    if platform_role == "admin":
-        return True
+    if platform_role == "auditor":
+        return False
     with engine.begin() as conn:
+        set_rls_context(conn, user_id=user_id, platform_role=platform_role)
+        proj_row = conn.execute(
+            text(
+                """
+                SELECT status
+                  FROM public.projects
+                 WHERE id = CAST(:pid AS pg_catalog.uuid)
+                   AND status <> 'soft_deleted'
+                """
+            ),
+            {"pid": str(pid)},
+        ).one_or_none()
+        if proj_row is None:
+            return False
+        if platform_role == "admin":
+            return True
         set_rls_context(conn, user_id=user_id, project_id=pid, platform_role=platform_role)
         row = conn.execute(
             text(
@@ -212,6 +228,21 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await websocket.close(code=4403, reason="FORBIDDEN_ROOM")
                     return
                 await hub.join_room(ws_conn, channel)
+                # Re-check membership/project status after joining to prevent concurrent revocation race.
+                try:
+                    still_allowed = await asyncio.to_thread(
+                        _can_join_room,
+                        engine,
+                        user_id=session.user_id,
+                        platform_role=session.platform_role,
+                        channel=channel,
+                    )
+                except Exception:
+                    await websocket.close(code=1011, reason="SERVICE_UNAVAILABLE")
+                    return
+                if not still_allowed:
+                    await websocket.close(code=4403, reason="FORBIDDEN_ROOM")
+                    return
                 await websocket.send_text(
                     json.dumps({"type": "subscribed", "channel": channel}, separators=(",", ":"))
                 )

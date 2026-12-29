@@ -17,10 +17,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SECRETS_DIR="${SECRETS_DIR:-${ROOT_DIR}/secrets}"
 PGDATA_DIR="${PGDATA_DIR:-${ROOT_DIR}/pgdata}"
 REDISDATA_DIR="${REDISDATA_DIR:-${ROOT_DIR}/redisdata}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-${ROOT_DIR}/evidence}"
 
 umask 077
-mkdir -p "${SECRETS_DIR}" "${PGDATA_DIR}" "${REDISDATA_DIR}"
-chmod 700 "${SECRETS_DIR}" "${PGDATA_DIR}" "${REDISDATA_DIR}"
+mkdir -p "${SECRETS_DIR}" "${PGDATA_DIR}" "${REDISDATA_DIR}" "${EVIDENCE_DIR}"
+chmod 700 "${SECRETS_DIR}" "${PGDATA_DIR}" "${REDISDATA_DIR}" "${EVIDENCE_DIR}"
 
 write_b64_secret() {
   local name="$1"
@@ -75,4 +76,4 @@ else
 fi
 
 echo "Secrets initialized in ${SECRETS_DIR} (0700 dir, 0400 files)."
-echo "Runtime data directories ready: ${PGDATA_DIR}, ${REDISDATA_DIR} (0700)."
+echo "Runtime data directories ready: ${PGDATA_DIR}, ${REDISDATA_DIR}, ${EVIDENCE_DIR} (0700)."

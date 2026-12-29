@@ -118,6 +118,39 @@ class WebSocketHub:
             await self.unregister(conn)
         return closed
 
+    async def close_user_in_room(
+        self,
+        user_id: str,
+        room: str,
+        *,
+        code: int = 4401,
+        reason: str = "PROJECT_ACCESS_REVOKED",
+    ) -> int:
+        async with self._lock:
+            targets = [c for c in self._by_room.get(room, ()) if c.user_id == user_id]
+        closed = 0
+        for conn in targets:
+            try:
+                await conn.websocket.close(code=code, reason=reason)
+                closed += 1
+            except Exception:
+                pass
+            await self.unregister(conn)
+        return closed
+
+    async def close_room(self, room: str, *, code: int = 4401, reason: str = "PROJECT_UNAVAILABLE") -> int:
+        async with self._lock:
+            targets = list(self._by_room.get(room, ()))
+        closed = 0
+        for conn in targets:
+            try:
+                await conn.websocket.close(code=code, reason=reason)
+                closed += 1
+            except Exception:
+                pass
+            await self.unregister(conn)
+        return closed
+
     async def close_all(self, *, code: int = 1011, reason: str = "SERVICE_UNAVAILABLE") -> int:
         async with self._lock:
             targets = [c for conns in self._by_user.values() for c in conns]
@@ -154,6 +187,69 @@ class WebSocketHub:
                         await self.close_session(event["session_id"])
                     elif etype == "user_revoked" and isinstance(event.get("user_id"), str):
                         await self.close_user(event["user_id"])
+                    elif (
+                        etype in {"project_member_revoked", "project_member_updated"}
+                        and isinstance(event.get("user_id"), str)
+                        and isinstance(event.get("project_id"), str)
+                    ):
+                        await self.close_user_in_room(
+                            event["user_id"],
+                            f"project:{event['project_id']}",
+                            code=4401,
+                            reason="PROJECT_ACCESS_REVOKED",
+                        )
+                    elif etype == "project_revoked" and isinstance(event.get("project_id"), str):
+                        await self.close_room(
+                            f"project:{event['project_id']}",
+                            code=4401,
+                            reason="PROJECT_UNAVAILABLE",
+                        )
+                    elif etype == "scope_invalidated" and isinstance(event.get("project_id"), str):
+                        await self.close_room(
+                            f"project:{event['project_id']}",
+                            code=4401,
+                            reason="SCOPE_CHANGED",
+                        )
+                    elif etype == "scope_tightened" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "scope.tightened",
+                                "project_id": event["project_id"],
+                                "scope_version": event.get("scope_version"),
+                                "scope_hash": event.get("scope_hash"),
+                            },
+                        )
+                    elif etype == "passthrough_updated" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "passthrough.updated",
+                                "project_id": event["project_id"],
+                                "passthrough_hash": event.get("passthrough_hash"),
+                            },
+                        )
+                    elif etype == "authz_revoked" and isinstance(event.get("project_id"), str):
+                        await self.close_room(
+                            f"project:{event['project_id']}",
+                            code=4401,
+                            reason="AUTHZ_REVOKED",
+                        )
+                    elif etype == "authz_expired" and isinstance(event.get("project_id"), str):
+                        await self.close_room(
+                            f"project:{event['project_id']}",
+                            code=4401,
+                            reason="AUTHZ_EXPIRED",
+                        )
+                    elif etype == "authz_approved" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "authz.approved",
+                                "project_id": event["project_id"],
+                                "authorization_id": event.get("authorization_id"),
+                            },
+                        )
             except asyncio.CancelledError:
                 break
             except Exception as exc:

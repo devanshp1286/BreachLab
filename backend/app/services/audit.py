@@ -262,15 +262,24 @@ def verify_audit_chain(target: Connection | Session) -> AuditVerifyResult:
     )
 
 
-def create_signed_checkpoint(target: Connection | Session, *, hmac_key: bytes) -> SignedCheckpoint:
-    """Create and persist an HMAC-signed checkpoint of the verified global audit chain head."""
+def sign_current_checkpoint(target: Connection | Session, *, hmac_key: bytes) -> SignedCheckpoint:
+    """Verify the global audit chain and return an HMAC-signed checkpoint WITHOUT persisting it."""
     result = verify_audit_chain(target)
     if result.integrity_status != "OK":
         raise AuditWriteError(
             f"Cannot sign checkpoint while audit chain is invalid ({result.failure_reason} at seq {result.first_invalid_seq_no})."
         )
     sig = hmac_sha256_hex(hmac_key, _checkpoint_message(result.head_seq_no, result.head_event_hash))
-    cp_id = uuid.uuid4()
+    return SignedCheckpoint(
+        checkpoint_id=uuid.uuid4(),
+        seq_no=result.head_seq_no,
+        event_hash=result.head_event_hash,
+        hmac_sig=sig,
+    )
+
+
+def record_exported_checkpoint(target: Connection | Session, checkpoint: SignedCheckpoint) -> None:
+    """Persist an already-exported checkpoint row into public.audit_checkpoints."""
     target.execute(
         text(
             """
@@ -284,18 +293,19 @@ def create_signed_checkpoint(target: Connection | Session, *, hmac_key: bytes) -
             """
         ),
         {
-            "id": str(cp_id),
-            "seq_no": result.head_seq_no,
-            "event_hash": result.head_event_hash,
-            "hmac_sig": sig,
+            "id": str(checkpoint.checkpoint_id),
+            "seq_no": checkpoint.seq_no,
+            "event_hash": checkpoint.event_hash,
+            "hmac_sig": checkpoint.hmac_sig,
         },
     )
-    return SignedCheckpoint(
-        checkpoint_id=cp_id,
-        seq_no=result.head_seq_no,
-        event_hash=result.head_event_hash,
-        hmac_sig=sig,
-    )
+
+
+def create_signed_checkpoint(target: Connection | Session, *, hmac_key: bytes) -> SignedCheckpoint:
+    """Create and persist an HMAC-signed checkpoint of the verified global audit chain head."""
+    cp = sign_current_checkpoint(target, hmac_key=hmac_key)
+    record_exported_checkpoint(target, cp)
+    return cp
 
 
 def verify_against_external_checkpoint(
@@ -319,6 +329,16 @@ def verify_against_external_checkpoint(
         cp_hash = str(checkpoint["event_hash"]).strip().lower()
         cp_sig = str(checkpoint["hmac_sig"])
 
+    if cp_seq < 0:
+        return AuditVerifyResult(
+            integrity_status="FAILED",
+            checked_count=0,
+            head_seq_no=0,
+            head_event_hash="",
+            first_invalid_seq_no=cp_seq,
+            failure_reason="EXTERNAL_CHECKPOINT_INVALID_SEQ_NO",
+        )
+
     if not verify_hmac_sha256(hmac_key, _checkpoint_message(cp_seq, cp_hash), cp_sig):
         return AuditVerifyResult(
             integrity_status="FAILED",
@@ -331,6 +351,20 @@ def verify_against_external_checkpoint(
 
     result = verify_audit_chain(target)
     if result.integrity_status != "OK":
+        return result
+
+    # Genesis checkpoint (seq_no = 0): there is no row in audit_events (seq_no >= 1).
+    # Verify the genesis hash is strictly 64 zeros; any intact chain (head_seq_no >= 0) passes.
+    if cp_seq == 0:
+        if cp_hash != "0" * 64:
+            return AuditVerifyResult(
+                integrity_status="FAILED",
+                checked_count=result.checked_count,
+                head_seq_no=result.head_seq_no,
+                head_event_hash=result.head_event_hash,
+                first_invalid_seq_no=0,
+                failure_reason="EXTERNAL_CHECKPOINT_HASH_MISMATCH",
+            )
         return result
 
     if result.head_seq_no < cp_seq:

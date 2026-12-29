@@ -578,6 +578,230 @@ class Task5AuthAndMFATests(unittest.TestCase):
 """
         self.assertIn("PASS", _run_in_backend(_harness(body)).stdout)
 
+    def test_mfa_verify_wrong_totp_lockout_across_logins_and_parallel(self) -> None:
+        body = """
+    srv, th = start_srv(18091)
+    try:
+        # Part A: Wrong TOTP across fresh password logins (correct password MUST NOT reset failed_attempts!).
+        uid, email, pw = mk_user()
+        secret, enroll_step, _, _, _ = enroll_user(18091, email, pw)
+        valid_codes = {totp_code_for_step(secret, enroll_step + d) for d in (-2, -1, 0, 1, 2)}
+        wrong_totp = next(f'{i:06d}' for i in range(100000, 100100) if f'{i:06d}' not in valid_codes)
+
+        clear_auth_rl()
+        _, d1, t1, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': pw})
+        h1 = {'Cookie': f'{SESSION_COOKIE_HTTPS}={t1}', 'X-CSRF-Token': d1['csrf_token']}
+        for _ in range(3):
+            st, dm, _, _ = req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=h1, payload={'code': wrong_totp})
+            assert st == 401 and dm['error_code'] == 'INVALID_CREDENTIALS'
+
+        with engine.begin() as conn:
+            fa, lvl, lu = conn.execute(text('SELECT failed_attempts, lockout_level, locked_until FROM public.users WHERE id = :uid'), {'uid': str(uid)}).one()
+        assert fa == 3 and lvl == 0 and lu is None, (fa, lvl, lu)
+
+        # Fresh login with CORRECT password must NOT reset failed_attempts before MFA succeeds!
+        clear_auth_rl()
+        st_l2, d2, t2, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': pw})
+        assert st_l2 == 200 and d2['state'] == 'mfa_pending'
+        with engine.begin() as conn:
+            fa_after_pw = conn.execute(text('SELECT failed_attempts FROM public.users WHERE id = :uid'), {'uid': str(uid)}).scalar_one()
+        assert fa_after_pw == 3, f'Correct password unexpectedly reset failed_attempts to {fa_after_pw}'
+
+        h2 = {'Cookie': f'{SESSION_COOKIE_HTTPS}={t2}', 'X-CSRF-Token': d2['csrf_token']}
+        for _ in range(2):
+            st, dm, _, _ = req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=h2, payload={'code': wrong_totp})
+            assert st == 401 and dm['error_code'] == 'INVALID_CREDENTIALS'
+
+        with engine.begin() as conn:
+            fa2, lvl2, lu2 = conn.execute(text('SELECT failed_attempts, lockout_level, locked_until FROM public.users WHERE id = :uid'), {'uid': str(uid)}).one()
+            delta_min = round((lu2 - utc_now()).total_seconds() / 60.0)
+        assert fa2 == 0 and lvl2 == 1 and abs(delta_min - 15) <= 1, (fa2, lvl2, delta_min)
+
+        # While locked: even a valid future-step TOTP and fresh password login are blocked!
+        with engine.begin() as conn:
+            conn.execute(text('UPDATE public.user_mfa SET last_used_step = :st WHERE user_id = :uid'), {'st': enroll_step - 2, 'uid': str(uid)})
+        valid_totp = totp_code_for_step(secret, enroll_step)
+        st_v, _, _, _ = req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=h2, payload={'code': valid_totp})
+        st_lp, _, _, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': pw})
+        assert st_v == 401 and st_lp == 401, (st_v, st_lp)
+
+        # Part B: Parallel wrong-TOTP burst across multiple mfa_pending sessions cannot bypass lockout.
+        uid2, email2, pw2 = mk_user()
+        secret2, step2, _, _, _ = enroll_user(18091, email2, pw2)
+        valid2 = {totp_code_for_step(secret2, step2 + d) for d in (-2, -1, 0, 1, 2)}
+        wrong2 = next(f'{i:06d}' for i in range(200000, 200100) if f'{i:06d}' not in valid2)
+        clear_auth_rl()
+        sessions = []
+        for _ in range(3):
+            _, ds, ts, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email2, 'password': pw2})
+            sessions.append({'Cookie': f'{SESSION_COOKIE_HTTPS}={ts}', 'X-CSRF-Token': ds['csrf_token']})
+        barrier = threading.Barrier(10)
+        def fire(i):
+            barrier.wait()
+            return req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=sessions[i % len(sessions)], payload={'code': wrong2})[0]
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            statuses = list(pool.map(fire, range(10)))
+        assert all(s == 401 for s in statuses), statuses
+        with engine.begin() as conn:
+            fa_p, lvl_p, lu_p = conn.execute(text('SELECT failed_attempts, lockout_level, locked_until FROM public.users WHERE id = :uid'), {'uid': str(uid2)}).one()
+            set_rls_context(conn, platform_role='admin')
+            lock_cnt = conn.execute(text("SELECT count(*) FROM public.audit_events WHERE action = 'auth.account_locked' AND target_resource_id = :uid"), {'uid': str(uid2)}).scalar_one()
+        assert fa_p == 0 and lvl_p == 1 and lu_p is not None and lock_cnt == 1, (fa_p, lvl_p, lu_p, lock_cnt)
+        print('PASS')
+    finally:
+        stop_srv(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_harness(body)).stdout)
+
+    def test_mfa_verify_wrong_and_reused_recovery_code_lockout(self) -> None:
+        body = """
+    srv, th = start_srv(18091)
+    try:
+        # Part A: Wrong recovery codes across fresh password logins lock out without password resetting count.
+        uid, email, pw = mk_user()
+        secret, enroll_step, codes, _, _ = enroll_user(18091, email, pw)
+
+        clear_auth_rl()
+        _, d1, t1, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': pw})
+        h1 = {'Cookie': f'{SESSION_COOKIE_HTTPS}={t1}', 'X-CSRF-Token': d1['csrf_token']}
+        for i in range(3):
+            st, _, _, _ = req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=h1, payload={'code': f'BADCODE-{i:04d}', 'use_recovery_code': True})
+            assert st == 401
+
+        clear_auth_rl()
+        _, d2, t2, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': pw})
+        with engine.begin() as conn:
+            fa_mid = conn.execute(text('SELECT failed_attempts FROM public.users WHERE id = :uid'), {'uid': str(uid)}).scalar_one()
+        assert fa_mid == 3, fa_mid
+
+        h2 = {'Cookie': f'{SESSION_COOKIE_HTTPS}={t2}', 'X-CSRF-Token': d2['csrf_token']}
+        for i in range(2):
+            st, _, _, _ = req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=h2, payload={'code': f'BADCODE-X{i}', 'use_recovery_code': True})
+            assert st == 401
+
+        with engine.begin() as conn:
+            fa, lvl, lu = conn.execute(text('SELECT failed_attempts, lockout_level, locked_until FROM public.users WHERE id = :uid'), {'uid': str(uid)}).one()
+        assert fa == 0 and lvl == 1 and lu is not None
+        # Valid recovery code AND fresh login blocked while locked!
+        st_rc, _, _, _ = req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=h2, payload={'code': codes[0], 'use_recovery_code': True})
+        st_lg, _, _, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': pw})
+        assert st_rc == 401 and st_lg == 401
+
+        # Part B: Reused recovery code across fresh logins also locks out.
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE public.users SET locked_until = now() - interval '1 second', lockout_level = 0, failed_attempts = 0 WHERE id = :uid"), {'uid': str(uid)})
+        clear_auth_rl()
+        _, d_ok, t_ok, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': pw})
+        h_ok = {'Cookie': f'{SESSION_COOKIE_HTTPS}={t_ok}', 'X-CSRF-Token': d_ok['csrf_token']}
+        st_use, _, _, _ = req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=h_ok, payload={'code': codes[0], 'use_recovery_code': True})
+        assert st_use == 200
+
+        for attempt in range(5):
+            clear_auth_rl()
+            _, dr, tr, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': pw})
+            hr = {'Cookie': f'{SESSION_COOKIE_HTTPS}={tr}', 'X-CSRF-Token': dr['csrf_token']}
+            st_rep, _, _, _ = req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=hr, payload={'code': codes[0], 'use_recovery_code': True})
+            assert st_rep == 401, attempt
+        with engine.begin() as conn:
+            lvl_rep, lu_rep = conn.execute(text('SELECT lockout_level, locked_until FROM public.users WHERE id = :uid'), {'uid': str(uid)}).one()
+        assert lvl_rep == 1 and lu_rep is not None
+
+        # Part C: Parallel wrong recovery codes cannot bypass lockout.
+        uid2, email2, pw2 = mk_user()
+        _, _, codes2, _, _ = enroll_user(18091, email2, pw2)
+        clear_auth_rl()
+        sess2 = []
+        for _ in range(3):
+            _, ds, ts, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email2, 'password': pw2})
+            sess2.append({'Cookie': f'{SESSION_COOKIE_HTTPS}={ts}', 'X-CSRF-Token': ds['csrf_token']})
+        barrier = threading.Barrier(10)
+        def fire(i):
+            barrier.wait()
+            return req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=sess2[i % len(sess2)], payload={'code': f'WRONG-{i:05d}', 'use_recovery_code': True})[0]
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            statuses = list(pool.map(fire, range(10)))
+        assert all(s == 401 for s in statuses), statuses
+        with engine.begin() as conn:
+            fa2, lvl2, lu2 = conn.execute(text('SELECT failed_attempts, lockout_level, locked_until FROM public.users WHERE id = :uid'), {'uid': str(uid2)}).one()
+            set_rls_context(conn, platform_role='admin')
+            lock_cnt = conn.execute(text("SELECT count(*) FROM public.audit_events WHERE action = 'auth.account_locked' AND target_resource_id = :uid"), {'uid': str(uid2)}).scalar_one()
+        assert fa2 == 0 and lvl2 == 1 and lu2 is not None and lock_cnt == 1
+        print('PASS')
+    finally:
+        stop_srv(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_harness(body)).stdout)
+
+    def test_step_up_wrong_totp_lockout_across_logins_and_parallel(self) -> None:
+        body = """
+    srv, th = start_srv(18091)
+    try:
+        # Part A: Wrong TOTP at step-up accumulates, survives fresh password login, and locks out.
+        uid, email, pw = mk_user()
+        secret, step, _, act_tok, act_csrf = enroll_user(18091, email, pw)
+        valid_codes = {totp_code_for_step(secret, step + d) for d in (-2, -1, 0, 1, 2)}
+        wrong_totp = next(f'{i:06d}' for i in range(300000, 300100) if f'{i:06d}' not in valid_codes)
+        h_act = {'Cookie': f'{SESSION_COOKIE_HTTPS}={act_tok}', 'X-CSRF-Token': act_csrf}
+
+        clear_auth_rl()
+        for _ in range(3):
+            st, dm, _, _ = req(18091, 'POST', '/api/v1/auth/step-up', headers=h_act, payload={'code': wrong_totp})
+            assert st == 401 and dm['error_code'] == 'INVALID_CREDENTIALS'
+
+        # Fresh login with CORRECT password must NOT reset failed_attempts!
+        clear_auth_rl()
+        st_l, d_l, _, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': pw})
+        assert st_l == 200 and d_l['state'] == 'mfa_pending'
+        with engine.begin() as conn:
+            fa_mid = conn.execute(text('SELECT failed_attempts FROM public.users WHERE id = :uid'), {'uid': str(uid)}).scalar_one()
+        assert fa_mid == 3, fa_mid
+
+        for _ in range(2):
+            st, _, _, _ = req(18091, 'POST', '/api/v1/auth/step-up', headers=h_act, payload={'code': wrong_totp})
+            assert st == 401
+
+        with engine.begin() as conn:
+            fa, lvl, lu = conn.execute(text('SELECT failed_attempts, lockout_level, locked_until FROM public.users WHERE id = :uid'), {'uid': str(uid)}).one()
+            delta_min = round((lu - utc_now()).total_seconds() / 60.0)
+        assert fa == 0 and lvl == 1 and abs(delta_min - 15) <= 1
+
+        # Valid TOTP step-up AND fresh login blocked while locked; audit event emitted!
+        with engine.begin() as conn:
+            conn.execute(text('UPDATE public.user_mfa SET last_used_step = :st WHERE user_id = :uid'), {'st': step - 2, 'uid': str(uid)})
+        valid_totp = totp_code_for_step(secret, step)
+        st_su, _, _, _ = req(18091, 'POST', '/api/v1/auth/step-up', headers=h_act, payload={'code': valid_totp})
+        st_lg, _, _, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': pw})
+        assert st_su == 401 and st_lg == 401
+        with engine.begin() as conn:
+            set_rls_context(conn, platform_role='admin')
+            blk_cnt = conn.execute(text("SELECT count(*) FROM public.audit_events WHERE action = 'auth.step_up_blocked_locked' AND target_resource_id = :uid"), {'uid': str(uid)}).scalar_one()
+        assert blk_cnt >= 1, blk_cnt
+
+        # Part B: Parallel wrong-TOTP step-up requests cannot bypass lockout.
+        uid2, email2, pw2 = mk_user()
+        secret2, step2, _, act_tok2, act_csrf2 = enroll_user(18091, email2, pw2)
+        valid2 = {totp_code_for_step(secret2, step2 + d) for d in (-2, -1, 0, 1, 2)}
+        wrong2 = next(f'{i:06d}' for i in range(400000, 400100) if f'{i:06d}' not in valid2)
+        h_act2 = {'Cookie': f'{SESSION_COOKIE_HTTPS}={act_tok2}', 'X-CSRF-Token': act_csrf2}
+        clear_auth_rl()
+        barrier = threading.Barrier(10)
+        def fire(_i):
+            barrier.wait()
+            return req(18091, 'POST', '/api/v1/auth/step-up', headers=h_act2, payload={'code': wrong2})[0]
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            statuses = list(pool.map(fire, range(10)))
+        assert all(s == 401 for s in statuses), statuses
+        with engine.begin() as conn:
+            fa2, lvl2, lu2 = conn.execute(text('SELECT failed_attempts, lockout_level, locked_until FROM public.users WHERE id = :uid'), {'uid': str(uid2)}).one()
+            set_rls_context(conn, platform_role='admin')
+            lock_cnt = conn.execute(text("SELECT count(*) FROM public.audit_events WHERE action = 'auth.account_locked' AND target_resource_id = :uid"), {'uid': str(uid2)}).scalar_one()
+        assert fa2 == 0 and lvl2 == 1 and lu2 is not None and lock_cnt == 1
+        print('PASS')
+    finally:
+        stop_srv(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_harness(body)).stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

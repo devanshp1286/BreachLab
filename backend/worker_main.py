@@ -13,10 +13,12 @@ import redis
 
 from app.config import Settings
 from app.db.session import DatabaseConfig, build_engine
+from app.workers.audit_checkpoint_exporter import AppendOnlyFileCheckpointSink, export_signed_checkpoint
 from app.workers.audit_verifier import run_audit_integrity_check
+from app.workers.authz_expiry import sweep_expired_authorizations
 
 HEARTBEAT_PATH = Path("/tmp/worker.heartbeat")
-POLL_SECONDS = 5.0
+POLL_SECONDS = 1.0
 AUDIT_VERIFY_INTERVAL_SECONDS = 86400.0
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -73,6 +75,19 @@ def main() -> int:
         max_overflow=2,
     )
     last_audit_verify: float | None = None
+    last_checkpoint_export: float | None = None
+    checkpoint_sink = (
+        AppendOnlyFileCheckpointSink(settings.audit_checkpoint_export_dir)
+        if settings.audit_checkpoint_export_dir is not None
+        else None
+    )
+    if checkpoint_sink is not None:
+        logger.info(
+            "External audit checkpoint exporter enabled (interval=%.0fs).",
+            settings.audit_checkpoint_interval_seconds,
+        )
+    else:
+        logger.info("External audit checkpoint exporter disabled (AUDIT_CHECKPOINT_EXPORT_DIR unset).")
 
     stop_requested = False
 
@@ -91,12 +106,30 @@ def main() -> int:
                 tmp.write_text(str(int(time.time())), encoding="utf-8")
                 os.replace(tmp, HEARTBEAT_PATH)
                 now = time.monotonic()
+                try:
+                    sweep_expired_authorizations(engine, rclient)
+                except Exception:
+                    logger.warning("Authorization expiry sweep encountered an error.")
                 if last_audit_verify is None or (now - last_audit_verify >= AUDIT_VERIFY_INTERVAL_SECONDS):
                     try:
                         run_audit_integrity_check(engine, hmac_salt=settings.audit_hmac_key)
                     except Exception:
                         logger.warning("Scheduled audit integrity check encountered an error.")
                     last_audit_verify = now
+                if checkpoint_sink is not None and (
+                    last_checkpoint_export is None
+                    or (now - last_checkpoint_export >= settings.audit_checkpoint_interval_seconds)
+                ):
+                    try:
+                        export_signed_checkpoint(
+                            engine,
+                            hmac_key=settings.audit_hmac_key,
+                            sink=checkpoint_sink,
+                            hmac_salt=settings.audit_hmac_key,
+                        )
+                    except Exception:
+                        logger.warning("Scheduled external audit checkpoint export encountered an error.")
+                    last_checkpoint_export = now
             else:
                 if HEARTBEAT_PATH.exists():
                     HEARTBEAT_PATH.unlink()

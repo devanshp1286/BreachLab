@@ -54,7 +54,7 @@ AUTH_IP_RATE_LIMIT_PER_MIN = 30
 AUTH_IP_RATE_WINDOW_SECONDS = 60
 
 _GLOBAL_DEK_LOCK_KEY = 782341982341001
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+\Z")
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +78,7 @@ def normalize_email(email: str) -> str:
 
 def validate_email_format(email: str) -> str:
     norm = normalize_email(email)
-    if len(norm) > 254 or not _EMAIL_RE.match(norm):
+    if len(norm) > 254 or not _EMAIL_RE.fullmatch(norm):
         raise AppError(422, "VALIDATION_ERROR", "Invalid email address.")
     return norm
 
@@ -900,7 +900,7 @@ def perform_step_up(
         user_row = conn.execute(
             text(
                 """
-                SELECT failed_attempts, locked_until, lockout_level
+                SELECT status, failed_attempts, locked_until, lockout_level
                   FROM public.users
                  WHERE id = CAST(:uid AS pg_catalog.uuid)
                    FOR UPDATE
@@ -908,7 +908,22 @@ def perform_step_up(
             ),
             {"uid": str(session.user_id)},
         ).one()
-        if user_row.locked_until is not None and user_row.locked_until > current:
+        if user_row.status != "active" or (user_row.locked_until is not None and user_row.locked_until > current):
+            append_audit_event(
+                conn,
+                AuditEventInput(
+                    actor_user_id=session.user_id,
+                    actor_role=session.platform_role,
+                    actor_ip=actor_ip,
+                    user_agent=user_agent,
+                    session_id_hash=session.token_hash,
+                    action="auth.step_up_blocked_locked" if user_row.status == "active" else "auth.step_up_blocked_inactive",
+                    target_resource_type="user",
+                    target_resource_id=str(session.user_id),
+                    outcome="denied",
+                    reason_code="ACCOUNT_LOCKED" if user_row.status == "active" else "ACCOUNT_INACTIVE",
+                ),
+            )
             failure_error = AppError(401, "INVALID_CREDENTIALS", GENERIC_MFA_ERROR)
         else:
             mfa_row = conn.execute(
@@ -960,6 +975,12 @@ def perform_step_up(
                     conn.execute(
                         text("UPDATE public.user_mfa SET last_used_step = :step WHERE user_id = CAST(:uid AS pg_catalog.uuid)"),
                         {"step": matched_step, "uid": str(session.user_id)},
+                    )
+                    conn.execute(
+                        text(
+                            "UPDATE public.users SET failed_attempts = 0, lockout_level = 0, locked_until = NULL WHERE id = CAST(:uid AS pg_catalog.uuid)"
+                        ),
+                        {"uid": str(session.user_id)},
                     )
                     rotated = rotate_session(
                         conn,

@@ -153,6 +153,10 @@ class Settings:
     session_hash_salt: bytes
     platform_self_hosts: tuple[str, ...]
     platform_reserved_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+    audit_checkpoint_export_dir: Path | None = None
+    audit_checkpoint_interval_seconds: float = 3600.0
+    evidence_storage_dir: Path = Path("/var/lib/breachlab/evidence")
+    allow_single_approver_self_approval: bool = False
 
     def __repr__(self) -> str:
         return f"Settings(env={self.env!r}, role={self.role!r}, secrets=<redacted>)"
@@ -228,6 +232,29 @@ class Settings:
             )
         )
 
+        raw_cp_dir = env_map.get("AUDIT_CHECKPOINT_EXPORT_DIR", "").strip()
+        cp_dir: Path | None = None
+        if raw_cp_dir:
+            cand_dir = Path(raw_cp_dir)
+            if not cand_dir.is_absolute():
+                raise ConfigError("AUDIT_CHECKPOINT_EXPORT_DIR must be an absolute path.")
+            cp_dir = cand_dir
+
+        raw_cp_interval = env_map.get("AUDIT_CHECKPOINT_INTERVAL_SECONDS", "3600").strip()
+        try:
+            cp_interval = float(raw_cp_interval)
+        except ValueError as exc:
+            raise ConfigError("AUDIT_CHECKPOINT_INTERVAL_SECONDS must be numeric.") from exc
+        if not (10.0 <= cp_interval <= 86400.0):
+            raise ConfigError("AUDIT_CHECKPOINT_INTERVAL_SECONDS must be between 10 and 86400.")
+
+        raw_ev_dir = env_map.get("EVIDENCE_STORAGE_DIR", "/var/lib/breachlab/evidence").strip()
+        ev_dir = Path(raw_ev_dir)
+        if not raw_ev_dir or not ev_dir.is_absolute():
+            raise ConfigError("EVIDENCE_STORAGE_DIR must be an absolute path.")
+
+        allow_single_self = _parse_bool(env_map.get("ALLOW_SINGLE_APPROVER_SELF_APPROVAL", "false"))
+
         return cls(
             env=env,
             role=role,
@@ -247,4 +274,8 @@ class Settings:
             session_hash_salt=session_hash_salt,
             platform_self_hosts=self_hosts,
             platform_reserved_cidrs=reserved_cidrs,
+            audit_checkpoint_export_dir=cp_dir,
+            audit_checkpoint_interval_seconds=cp_interval,
+            evidence_storage_dir=ev_dir,
+            allow_single_approver_self_approval=allow_single_self,
         )
