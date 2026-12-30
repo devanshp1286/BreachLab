@@ -10,10 +10,11 @@ from typing import Any
 import redis
 from sqlalchemy import Connection, Engine, text
 
+from app.db.rls import set_rls_context
 from app.schemas.errors import AppError
 from app.services.audit import AuditEventInput, AuditWriteError, append_audit_event
 from app.services.projects import _load_project_and_role
-from app.services.sessions import ActiveSession, require_fresh_step_up, utc_now
+from app.services.sessions import ActiveSession, WS_REVOCATION_CHANNEL, require_fresh_step_up, utc_now
 
 KILL_SWITCH_CHANNEL = "kill_switch:events"
 GLOBAL_SCOPE_KEY = "global"
@@ -187,6 +188,7 @@ def set_global_kill_switch(
         require_fresh_step_up(actor, now=current)
     clean_reason = _clean_reason(reason, required=not stopped)
 
+    dropped_items: list[tuple[uuid.UUID, uuid.UUID]] = []
     with engine.begin() as conn:
         row = _upsert_kill_switch(
             conn,
@@ -196,6 +198,16 @@ def set_global_kill_switch(
             reason=clean_reason,
             now=current,
         )
+        if stopped:
+            from app.services.intercept import drop_held_items_in_tx
+
+            set_rls_context(conn, user_id=actor.user_id, platform_role="admin")
+            dropped_items = drop_held_items_in_tx(
+                conn,
+                project_id=None,
+                status_value="kill_switch_dropped",
+                now=current,
+            )
         _audit_or_503(
             conn,
             AuditEventInput(
@@ -208,10 +220,32 @@ def set_global_kill_switch(
                 target_resource_type="kill_switch",
                 target_resource_id=GLOBAL_SCOPE_KEY,
                 outcome="success",
-                metadata={"scope": "global", "reason": clean_reason, "version": int(row.version)},
+                metadata={
+                    "scope": "global",
+                    "reason": clean_reason,
+                    "version": int(row.version),
+                    "intercept_dropped": len(dropped_items),
+                },
             ),
         )
         _sync_redis_state(rclient, scope_key=GLOBAL_SCOPE_KEY, stopped=stopped, reason=clean_reason)
+    for pid, iid in dropped_items:
+        try:
+            rclient.publish(
+                WS_REVOCATION_CHANNEL,
+                json.dumps(
+                    {
+                        "type": "intercept_item_resolved",
+                        "project_id": str(pid),
+                        "item_id": str(iid),
+                        "status": "kill_switch_dropped",
+                        "decision": "drop",
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        except Exception:
+            pass
     return _format_state(row, global_stopped=stopped)
 
 
@@ -269,6 +303,7 @@ def set_project_kill_switch(
             require_fresh_step_up(actor, now=current)
 
         clean_reason = _clean_reason(reason, required=not stopped)
+        dropped_items: list[tuple[uuid.UUID, uuid.UUID]] = []
         row = _upsert_kill_switch(
             conn,
             scope_key=scope_key,
@@ -277,6 +312,22 @@ def set_project_kill_switch(
             reason=clean_reason,
             now=current,
         )
+        if stopped:
+            from app.services.intercept import drop_held_items_in_tx
+
+            set_rls_context(
+                conn,
+                user_id=actor.user_id,
+                project_id=project_id,
+                platform_role=actor.platform_role,
+                project_role=project_role,
+            )
+            dropped_items = drop_held_items_in_tx(
+                conn,
+                project_id=project_id,
+                status_value="kill_switch_dropped",
+                now=current,
+            )
         g_stopped = bool(
             conn.execute(
                 text("SELECT stopped FROM public.kill_switch_state WHERE scope_key = 'global'")
@@ -296,10 +347,32 @@ def set_project_kill_switch(
                 target_resource_type="kill_switch",
                 target_resource_id=scope_key,
                 outcome="success",
-                metadata={"scope": "project", "reason": clean_reason, "version": int(row.version)},
+                metadata={
+                    "scope": "project",
+                    "reason": clean_reason,
+                    "version": int(row.version),
+                    "intercept_dropped": len(dropped_items),
+                },
             ),
         )
         _sync_redis_state(rclient, scope_key=scope_key, stopped=stopped, reason=clean_reason)
+    for pid, iid in dropped_items:
+        try:
+            rclient.publish(
+                WS_REVOCATION_CHANNEL,
+                json.dumps(
+                    {
+                        "type": "intercept_item_resolved",
+                        "project_id": str(pid),
+                        "item_id": str(iid),
+                        "status": "kill_switch_dropped",
+                        "decision": "drop",
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        except Exception:
+            pass
     res = _format_state(row, global_stopped=g_stopped)
     res["project_id"] = str(project_id)
     return res

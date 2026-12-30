@@ -19,6 +19,8 @@ from app.api.v1.audit import project_audit_router, router as audit_router
 from app.api.v1.auth import auth_router, me_router
 from app.api.v1.authorizations import router as authorizations_router
 from app.api.v1.budgets import admin_budgets_router, project_budgets_router
+from app.api.v1.history import router as history_router
+from app.api.v1.intercept import router as intercept_router
 from app.api.v1.projects import router as projects_router
 from app.api.v1.proxy_ca import router as proxy_ca_router
 from app.api.v1.scope import admin_lab_router, router as scope_router
@@ -175,6 +177,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(audit_router)
     app.include_router(auth_router)
     app.include_router(authorizations_router)
+    app.include_router(history_router)
+    app.include_router(intercept_router)
     app.include_router(me_router)
     app.include_router(project_audit_router)
     app.include_router(project_budgets_router)

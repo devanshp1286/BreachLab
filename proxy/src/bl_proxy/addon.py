@@ -20,7 +20,9 @@ import asyncio
 import base64
 import binascii
 import concurrent.futures
+import json
 import logging
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -112,6 +114,13 @@ class _FlowMeta:
     resp_bytes_seen: int = 0
     resp_truncated: bool = False
     ws_lease: ConcurrencyLease | None = None
+    intercept_http_requests: bool = False
+    intercept_http_responses: bool = False
+
+
+INTERCEPT_ENVELOPE_CONTENT_TYPE = "application/vnd.breachlab.intercept+json"
+_INTERCEPT_POLL_S = 0.12
+_RESP_TOKEN_CHARS = frozenset("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
 
 @dataclass
@@ -249,8 +258,8 @@ class BreachLabProxyAddon:
             self._settings,
             self._control,
             self._ca_cache,
-            on_abort_project=lambda pid, reason: force_close_project(pid),
-            on_abort_all=lambda reason: force_close_all(),
+            on_abort_project=lambda pid, reason: self._abort_project_all(pid, reason=reason),
+            on_abort_all=lambda reason: self._abort_everything(reason=reason),
         )
         set_lease_release_callback(self._state.release_lease)
         self._dns = ValidatedDnsResolver(ProxyDnsBackend(self._settings.lab_dns_overrides))
@@ -269,8 +278,44 @@ class BreachLabProxyAddon:
         self._pending_ws_meta: dict[str, _FlowMeta] = {}
         self._active_ws: dict[str, _WsConnState] = {}
         self._passthrough_conns: dict[str, _PassthroughState] = {}
+        self._held_cancels: dict[str, list[tuple[str, threading.Event]]] = {}
+        self._held_lock = threading.Lock()
         self._watcher_task: asyncio.Task[None] | None = None
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+
+    def _abort_project_all(self, project_id: str, *, reason: str = "unspecified") -> int:
+        with self._held_lock:
+            entries = list(self._held_cancels.get(project_id, ()))
+        for _cid, ev in entries:
+            ev.set()
+        pt_removed = 0
+        for cid, pt in list(self._passthrough_conns.items()):
+            if pt.project_id == project_id:
+                self._passthrough_conns.pop(cid, None)
+                pt_removed += 1
+        closed = force_close_project(project_id)
+        if pt_removed > 0:
+            logger.warning("PT_CLOSED source=pubsub reason=%s count=%d", reason, pt_removed)
+        return closed
+
+    def _abort_everything(self, *, reason: str = "unspecified") -> int:
+        with self._held_lock:
+            for entries in self._held_cancels.values():
+                for _cid, ev in entries:
+                    ev.set()
+        pt_removed = len(self._passthrough_conns)
+        self._passthrough_conns.clear()
+        closed = force_close_all()
+        if pt_removed > 0:
+            logger.warning("PT_CLOSED source=pubsub reason=%s count=%d", reason, pt_removed)
+        return closed
+
+    def _cancel_conn_intercepts(self, conn_id: str) -> None:
+        with self._held_lock:
+            for entries in self._held_cancels.values():
+                for cid, ev in entries:
+                    if cid == conn_id:
+                        ev.set()
 
     def running(self) -> None:
         self._state.start()
@@ -286,13 +331,120 @@ class BreachLabProxyAddon:
         if self._watcher_task is not None:
             self._watcher_task.cancel()
             self._watcher_task = None
-        force_close_all()
+        self._abort_everything()
         self._state.stop()
         self._control.close()
         self._ca_cache.evict_all()
         if self._executor is not None:
             self._executor.shutdown(wait=False)
             self._executor = None
+
+    async def _await_intercept_decision(
+        self,
+        *,
+        conn_id: str,
+        proxy_secret: str,
+        project_id: str,
+        item_kind: str,
+        method: str | None,
+        target_host: str,
+        target_port: int,
+        scheme: str,
+        raw_url: str,
+        scope_hash: str,
+        authz_id: str | None,
+        lab_override: bool,
+        envelope: dict[str, Any],
+        hold_timeout_s: int,
+    ) -> tuple[bool, dict[str, Any] | None, str, int, str]:
+        """Hold an HTTP/WS item encrypted in backend until Forward/Drop/Timeout/Stop-All (fail-closed)."""
+        loop = asyncio.get_running_loop()
+        raw_bytes = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        cancel_ev = threading.Event()
+        with self._held_lock:
+            self._held_cancels.setdefault(project_id, []).append((conn_id, cancel_ev))
+        try:
+            try:
+                enq = await loop.run_in_executor(
+                    None,
+                    lambda: self._control.enqueue_intercept_item(
+                        proxy_secret=proxy_secret,
+                        item_kind=item_kind,
+                        method=method,
+                        target_host=target_host,
+                        target_port=target_port,
+                        scheme=scheme,
+                        raw_url=raw_url,
+                        scope_hash_at_capture=scope_hash,
+                        authz_id=authz_id,
+                        lab_override=lab_override,
+                        content_type=INTERCEPT_ENVELOPE_CONTENT_TYPE,
+                        payload_bytes=raw_bytes,
+                    ),
+                )
+            except ControlPlaneError as exc:
+                return False, None, exc.error_code, (exc.status_code if exc.status_code in (403, 409, 413, 422, 503) else 503), exc.message
+            except Exception:
+                return False, None, "INTERCEPT_UNAVAILABLE", 503, "Intercept queue unavailable; item dropped fail-closed."
+
+            item_id = str(enq["item_id"])
+            deadline = time.monotonic() + max(5.0, float(hold_timeout_s) + 2.0)
+            while time.monotonic() < deadline:
+                if cancel_ev.is_set():
+                    return False, None, "KILL_SWITCH_ACTIVE", 503, "Intercepted item aborted by policy or Stop-All."
+                try:
+                    await loop.run_in_executor(None, self._state.assert_not_stopped_live, project_id)
+                    dec = await loop.run_in_executor(
+                        None,
+                        lambda: self._control.get_intercept_decision(proxy_secret=proxy_secret, item_id=item_id),
+                    )
+                except ControlPlaneError as exc:
+                    return False, None, exc.error_code, (407 if exc.status_code == 401 else 503), exc.message
+                except KillSwitchActiveError:
+                    return False, None, "KILL_SWITCH_ACTIVE", 503, "Stop-All engaged; intercepted item dropped."
+                except Exception:
+                    return False, None, "INTERCEPT_UNAVAILABLE", 503, "Intercept state unavailable; item dropped fail-closed."
+
+                decision = str(dec.get("decision") or "")
+                st = str(dec.get("status") or "")
+                if decision == "forward":
+                    raw_b64 = dec.get("payload_b64")
+                    if not isinstance(raw_b64, str):
+                        return False, None, "INTERCEPT_INVALID", 503, "Missing forwarded intercept payload."
+                    try:
+                        decoded = base64.b64decode(raw_b64, validate=True)
+                        parsed = json.loads(decoded.decode("utf-8"))
+                        if not isinstance(parsed, dict):
+                            raise ValueError("not dict")
+                        return True, parsed, "FORWARDED", 200, ""
+                    except Exception:
+                        return False, None, "INTERCEPT_INVALID", 503, "Malformed forwarded intercept payload."
+                if decision == "drop":
+                    code = "KILL_SWITCH_ACTIVE" if st == "kill_switch_dropped" else ("INTERCEPT_EXPIRED" if st == "expired_dropped" else "INTERCEPT_DROPPED")
+                    return False, None, code, 503, "Intercepted item was dropped."
+                await asyncio.sleep(_INTERCEPT_POLL_S)
+            return False, None, "INTERCEPT_EXPIRED", 503, "Intercept hold timed out; item dropped fail-closed."
+        finally:
+            with self._held_lock:
+                lst = self._held_cancels.get(project_id)
+                if lst:
+                    self._held_cancels[project_id] = [(c, e) for c, e in lst if e is not cancel_ev]
+                    if not self._held_cancels[project_id]:
+                        self._held_cancels.pop(project_id, None)
+
+    def _submit_egress_blocked_audit(self, proxy_secret: str, *, host: str, reason_code: str, lab_override: bool) -> None:
+        try:
+            self._control.submit_audit(
+                proxy_secret=proxy_secret,
+                action="egress.blocked",
+                target_resource_type="proxy_intercept",
+                outcome="denied",
+                reason_code=reason_code,
+                target_host=host,
+                lab_override=lab_override,
+            )
+        except Exception:
+            pass
 
     async def _watch_live_connections(self) -> None:
         """Re-validate idle WebSockets & pass-through tunnels every 0.25 s (<= 5 s SLA)."""
@@ -309,67 +461,83 @@ class BreachLabProxyAddon:
             except Exception as exc:
                 logger.warning("Live connection watcher error type=%s", type(exc).__name__)
 
-    def _check_live_batch(self, ws_items: list[_WsConnState], pt_items: list[_PassthroughState]) -> None:
-        now_mono = self._dns.monotonic()
-        for ws in ws_items:
-            try:
-                self._state.assert_not_stopped_live(ws.project_id)
-                self._state.authenticate(ws.proxy_secret)
-                pol = self._state.get_policy(ws.proxy_secret, ws.project_id)
-                if _matches_passthrough_host_port(ws.host, ws.port, pol.snapshot.passthrough_rules):
-                    raise ScopeViolationError("Target moved to pass-through list.")
-                guard = FailClosedStateGuard(_LivePolicyProvider(lambda _pid, p=pol: p))
-                guard.assert_authorized(pol.snapshot, mode="proxy")
-                evaluate_scope(ws.canon_url, pol.snapshot.scope_rules)
-                if now_mono >= ws.pin_expires_at:
-                    res = self._dns.resolve_and_validate(
-                        ws.host,
-                        ws.port,
-                        project_id=ws.project_id,
-                        platform_config=self._platform_cfg,
-                        lab_targets=pol.snapshot.lab_targets,
-                        bypass_cache=True,
-                    )
-                    ws.pin_expires_at = res.expires_at
-                if ws.lease is not None and (time.monotonic() - ws.last_renew_mono) >= 10.0:
-                    if not self._state.renew_lease(ws.lease):
-                        raise StateUnavailableError("WebSocket lease could not be renewed.")
-                    ws.last_renew_mono = time.monotonic()
-            except Exception as exc:
-                logger.info("Closing live WebSocket conn=%s reason=%s", ws.conn_id[:8], type(exc).__name__)
-                self._active_ws.pop(ws.conn_id, None)
-                self._state.release_lease(ws.lease)
-                force_close_conn_id(ws.conn_id)
+    def _check_one_ws(self, ws: _WsConnState, now_mono: float) -> None:
+        try:
+            self._state.assert_not_stopped_live(ws.project_id)
+            self._state.authenticate(ws.proxy_secret)
+            pol = self._state.get_policy(ws.proxy_secret, ws.project_id)
+            if _matches_passthrough_host_port(ws.host, ws.port, pol.snapshot.passthrough_rules):
+                raise ScopeViolationError("Target moved to pass-through list.")
+            guard = FailClosedStateGuard(_LivePolicyProvider(lambda _pid, p=pol: p))
+            guard.assert_authorized(pol.snapshot, mode="proxy")
+            evaluate_scope(ws.canon_url, pol.snapshot.scope_rules)
+            if now_mono >= ws.pin_expires_at:
+                res = self._dns.resolve_and_validate(
+                    ws.host,
+                    ws.port,
+                    project_id=ws.project_id,
+                    platform_config=self._platform_cfg,
+                    lab_targets=pol.snapshot.lab_targets,
+                    bypass_cache=True,
+                )
+                ws.pin_expires_at = res.expires_at
+            if ws.lease is not None and (time.monotonic() - ws.last_renew_mono) >= 10.0:
+                if not self._state.renew_lease(ws.lease):
+                    raise StateUnavailableError("WebSocket lease could not be renewed.")
+                ws.last_renew_mono = time.monotonic()
+        except Exception as exc:
+            logger.info("Closing live WebSocket conn=%s reason=%s", ws.conn_id[:8], type(exc).__name__)
+            self._active_ws.pop(ws.conn_id, None)
+            self._state.release_lease(ws.lease)
+            force_close_conn_id(ws.conn_id)
 
-        for pt in pt_items:
-            try:
-                self._state.assert_not_stopped_live(pt.project_id)
-                self._state.authenticate(pt.proxy_secret)
-                pol = self._state.get_policy(pt.proxy_secret, pt.project_id)
-                guard = FailClosedStateGuard(_LivePolicyProvider(lambda _pid, p=pol: p))
-                evaluate_passthrough(
+    def _check_one_pt(self, pt: _PassthroughState, now_mono: float) -> None:
+        try:
+            self._state.assert_not_stopped_live(pt.project_id)
+            self._state.authenticate(pt.proxy_secret)
+            pol = self._state.get_policy(pt.proxy_secret, pt.project_id)
+            guard = FailClosedStateGuard(_LivePolicyProvider(lambda _pid, p=pol: p))
+            evaluate_passthrough(
+                pt.host,
+                pt.port,
+                project_id=pt.project_id,
+                rules=pol.snapshot.passthrough_rules,
+                state_guard=guard,
+                dns_resolver=self._dns,
+                platform_config=self._platform_cfg,
+            )
+            if now_mono >= pt.pin_expires_at:
+                res = self._dns.resolve_and_validate(
                     pt.host,
                     pt.port,
                     project_id=pt.project_id,
-                    rules=pol.snapshot.passthrough_rules,
-                    state_guard=guard,
-                    dns_resolver=self._dns,
                     platform_config=self._platform_cfg,
+                    lab_targets=(),
+                    bypass_cache=True,
                 )
-                if now_mono >= pt.pin_expires_at:
-                    res = self._dns.resolve_and_validate(
-                        pt.host,
-                        pt.port,
-                        project_id=pt.project_id,
-                        platform_config=self._platform_cfg,
-                        lab_targets=(),
-                        bypass_cache=True,
-                    )
-                    pt.pin_expires_at = res.expires_at
-            except Exception as exc:
-                logger.info("Closing pass-through tunnel conn=%s reason=%s", pt.conn_id[:8], type(exc).__name__)
-                self._passthrough_conns.pop(pt.conn_id, None)
-                force_close_conn_id(pt.conn_id)
+                pt.pin_expires_at = res.expires_at
+        except Exception as exc:
+            logger.warning("PT_CLOSED source=cache_expiry reason=%s", type(exc).__name__)
+            self._passthrough_conns.pop(pt.conn_id, None)
+            force_close_conn_id(pt.conn_id)
+
+    def _check_live_batch(self, ws_items: list[_WsConnState], pt_items: list[_PassthroughState]) -> None:
+        now_mono = self._dns.monotonic()
+        total = len(ws_items) + len(pt_items)
+        if total <= 1:
+            for ws in ws_items:
+                self._check_one_ws(ws, now_mono)
+            for pt in pt_items:
+                self._check_one_pt(pt, now_mono)
+            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, total)) as ex:
+            futs = [ex.submit(self._check_one_ws, ws, now_mono) for ws in ws_items]
+            futs.extend(ex.submit(self._check_one_pt, pt, now_mono) for pt in pt_items)
+            for f in futs:
+                try:
+                    f.result()
+                except Exception:
+                    pass
 
     def _error_from_control(self, exc: ControlPlaneError) -> http.Response:
         if exc.status_code == 401:
@@ -743,11 +911,14 @@ class BreachLabProxyAddon:
             resolved_ip=resolved.primary_ip,
             resolved_expires_at=resolved.expires_at,
             canon_url=canon,
+            intercept_http_requests=policy.intercept.intercept_http_requests,
+            intercept_http_responses=policy.intercept.intercept_http_responses,
         )
 
-        # For WebSocket upgrades & chunked uploads, commit durable pre-forward `begin` RIGHT NOW
-        # (before Upgrade or any chunk reaches upstream) and acquire lease + issue ticket!
-        if is_ws or meta.is_chunked:
+        # For WebSocket upgrades & non-intercepted chunked uploads, commit durable pre-forward `begin`
+        # RIGHT NOW (before Upgrade or any chunk reaches upstream) and acquire lease + issue ticket!
+        # When request intercept is enabled for chunked uploads, defer to request() so dropped edits never dial upstream.
+        if is_ws or (meta.is_chunked and not meta.intercept_http_requests):
             if flow.server_conn.state == ConnectionState.OPEN:
                 if self._srv_policy_tag.get(flow.server_conn.id) != policy_tag:
                     force_close_conn_id(cid)
@@ -845,6 +1016,138 @@ class BreachLabProxyAddon:
 
         try:
             await loop.run_in_executor(None, self._state.assert_not_stopped_live, meta.auth.project_id)
+            live_pol = self._state.try_get_policy_cached(meta.auth.project_id)
+            if live_pol is None:
+                live_pol = await loop.run_in_executor(None, self._state.get_policy, meta.proxy_secret, meta.auth.project_id)
+            meta.policy = live_pol
+            meta.intercept_http_requests = live_pol.intercept.intercept_http_requests
+            meta.intercept_http_responses = live_pol.intercept.intercept_http_responses
+            if meta.intercept_http_requests:
+                req_env = {
+                    "v": 1,
+                    "kind": "http_request",
+                    "method": flow.request.method,
+                    "scheme": meta.scheme,
+                    "host": meta.host,
+                    "port": meta.port,
+                    "path": flow.request.path,
+                    "headers": [[k, v] for k, v in meta.request_headers],
+                    "body_b64": base64.b64encode(req_body).decode("ascii") if req_body else "",
+                    "truncated": req_trunc,
+                }
+                fwd_ok, fwd_env, ic_code, ic_status, ic_msg = await self._await_intercept_decision(
+                    conn_id=cid,
+                    proxy_secret=meta.proxy_secret,
+                    project_id=meta.auth.project_id,
+                    item_kind="http_request",
+                    method=flow.request.method,
+                    target_host=meta.host,
+                    target_port=meta.port,
+                    scheme=meta.scheme,
+                    raw_url=meta.raw_url,
+                    scope_hash=live_pol.snapshot.current_scope_hash,
+                    authz_id=meta.authz_id,
+                    lab_override=meta.lab_override,
+                    envelope=req_env,
+                    hold_timeout_s=live_pol.intercept.hold_timeout_seconds,
+                )
+                if not fwd_ok or fwd_env is None:
+                    self._flow_meta.pop(flow.id, None)
+                    flow.response = make_json_error(ic_status, ic_code, ic_msg)
+                    return
+
+                # Re-validate edited/forwarded HTTP request unconditionally through egress_guard + DNS pinning!
+                new_method = str(fwd_env.get("method") or flow.request.method)
+                new_scheme = str(fwd_env.get("scheme") or meta.scheme).lower()
+                new_host = str(fwd_env.get("host") or meta.host).strip().lower().rstrip(".")
+                new_port = int(fwd_env.get("port") or meta.port)
+                new_path = str(fwd_env.get("path") or flow.request.path)
+                new_hdrs = [(str(p[0]), str(p[1])) for p in (fwd_env.get("headers") or [])]
+                new_body_b64 = str(fwd_env.get("body_b64") or "")
+                new_body = base64.b64decode(new_body_b64, validate=True) if new_body_b64 else b""
+                if len(new_body) > self._settings.max_upload_bytes:
+                    self._flow_meta.pop(flow.id, None)
+                    flow.response = make_json_error(413, "PAYLOAD_TOO_LARGE", "Edited request body exceeds upload limit.")
+                    return
+                new_raw_url = f"{new_scheme}://{new_host}:{new_port}{new_path}"
+                try:
+                    await loop.run_in_executor(None, self._state.assert_not_stopped_live, meta.auth.project_id)
+                    await loop.run_in_executor(None, self._state.authenticate, meta.proxy_secret)
+                    recheck_pol = await loop.run_in_executor(None, self._state.get_policy, meta.proxy_secret, meta.auth.project_id)
+                    if _matches_passthrough_host_port(new_host, new_port, recheck_pol.snapshot.passthrough_rules):
+                        raise ScopeViolationError("Edited target is on the pass-through list.")
+                    recheck_guard = FailClosedStateGuard(_LivePolicyProvider(lambda _pid: recheck_pol))
+                    recheck_authz = recheck_guard.assert_authorized(recheck_pol.snapshot, mode="proxy")
+                    validate_http_method(new_method)
+                    recheck_canon = canonicalize_url(new_raw_url, allow_encoded_traversal=self._settings.allow_encoded_traversal)
+                    validate_request_headers(
+                        recheck_canon,
+                        new_hdrs,
+                        body_length=len(new_body),
+                        tls_sni=recheck_canon.host if recheck_canon.scheme == "https" else None,
+                    )
+                    recheck_scope = evaluate_scope(recheck_canon, recheck_pol.snapshot.scope_rules)
+                    recheck_dns = await loop.run_in_executor(
+                        None,
+                        lambda: self._dns.resolve_and_validate(
+                            recheck_canon.host,
+                            recheck_canon.port,
+                            project_id=meta.auth.project_id,
+                            platform_config=self._platform_cfg,
+                            lab_targets=recheck_pol.snapshot.lab_targets,
+                            bypass_cache=True,
+                        ),
+                    )
+                except EgressGuardError as exc:
+                    await loop.run_in_executor(
+                        None,
+                        lambda: self._submit_egress_blocked_audit(
+                            meta.proxy_secret,
+                            host=new_host,
+                            reason_code=exc.error_code,
+                            lab_override=meta.lab_override,
+                        ),
+                    )
+                    self._flow_meta.pop(flow.id, None)
+                    flow.response = self._error_from_egress(exc)
+                    return
+
+                new_policy_tag = (
+                    meta.auth.project_id,
+                    recheck_canon.host,
+                    recheck_canon.port,
+                    recheck_dns.primary_ip,
+                    recheck_pol.snapshot.current_scope_hash,
+                    recheck_authz.authorization_id,
+                    recheck_pol.allow_invalid_upstream_tls,
+                )
+                meta.policy = recheck_pol
+                meta.scheme = recheck_canon.scheme
+                meta.host = recheck_canon.host
+                meta.port = recheck_canon.port
+                meta.raw_url = new_raw_url
+                meta.request_headers = new_hdrs
+                meta.scope_rule_id = recheck_scope.matched_rule_id
+                meta.authz_id = recheck_authz.authorization_id
+                meta.lab_override = recheck_dns.lab_override
+                meta.policy_tag = new_policy_tag
+                meta.resolved_ip = recheck_dns.primary_ip
+                meta.resolved_expires_at = recheck_dns.expires_at
+                meta.canon_url = recheck_canon
+                meta.intercept_http_responses = recheck_pol.intercept.intercept_http_responses
+                req_body = new_body
+                req_trunc = bool(fwd_env.get("truncated", False))
+
+                flow.request.method = new_method
+                flow.request.scheme = meta.scheme
+                flow.request.host = meta.host
+                flow.request.port = meta.port
+                flow.request.path = new_path
+                flow.request.headers = http.Headers([(k.encode("latin-1"), v.encode("latin-1")) for k, v in new_hdrs])
+                flow.request.raw_content = new_body
+                if new_body and "content-length" not in flow.request.headers:
+                    flow.request.headers["content-length"] = str(len(new_body))
+
             begin_job = HistoryBeginJob(
                 history_id=meta.history_id,
                 proxy_secret=meta.proxy_secret,
@@ -924,6 +1227,17 @@ class BreachLabProxyAddon:
                 force_close_conn_id(flow.client_conn.id)
             return
 
+        # When HTTP response intercept is enabled, buffer the full response before sending to client.
+        live_pol = None
+        try:
+            live_pol = self._state.try_get_policy_cached(meta.auth.project_id)
+        except Exception:
+            pass
+        if live_pol is not None:
+            meta.intercept_http_responses = live_pol.intercept.intercept_http_responses
+        if meta.intercept_http_responses:
+            return
+
         cap = self._settings.max_capture_bytes
 
         def _tap_resp(chunk: bytes) -> bytes:
@@ -941,7 +1255,7 @@ class BreachLabProxyAddon:
 
         flow.response.stream = _tap_resp
 
-    def response(self, flow: http.HTTPFlow) -> None:
+    async def response(self, flow: http.HTTPFlow) -> None:
         meta = self._flow_meta.pop(flow.id, None)
         if meta is None or flow.response is None or not meta.begun:
             return
@@ -963,6 +1277,79 @@ class BreachLabProxyAddon:
                 resp_body = raw_r
 
         resp_hdrs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in flow.response.headers.fields]
+        if meta.intercept_http_responses and not (meta.is_ws and flow.response.status_code == 101):
+            loop = asyncio.get_running_loop()
+            live_pol = self._state.try_get_policy_cached(meta.auth.project_id)
+            if live_pol is None:
+                try:
+                    live_pol = await loop.run_in_executor(None, self._state.get_policy, meta.proxy_secret, meta.auth.project_id)
+                except Exception:
+                    live_pol = meta.policy
+            resp_env = {
+                "v": 1,
+                "kind": "http_response",
+                "status_code": int(flow.response.status_code),
+                "reason": str(flow.response.reason or ""),
+                "headers": [[k, v] for k, v in resp_hdrs],
+                "body_b64": base64.b64encode(resp_body).decode("ascii") if resp_body else "",
+                "truncated": resp_trunc,
+            }
+            fwd_ok, fwd_env, ic_code, ic_status, ic_msg = await self._await_intercept_decision(
+                conn_id=flow.client_conn.id,
+                proxy_secret=meta.proxy_secret,
+                project_id=meta.auth.project_id,
+                item_kind="http_response",
+                method=flow.request.method,
+                target_host=meta.host,
+                target_port=meta.port,
+                scheme=meta.scheme,
+                raw_url=meta.raw_url,
+                scope_hash=live_pol.snapshot.current_scope_hash,
+                authz_id=meta.authz_id,
+                lab_override=meta.lab_override,
+                envelope=resp_env,
+                hold_timeout_s=live_pol.intercept.hold_timeout_seconds,
+            )
+            if not fwd_ok or fwd_env is None:
+                flow.response = make_json_error(ic_status, ic_code, ic_msg)
+                resp_hdrs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in flow.response.headers.fields]
+                resp_body = flow.response.raw_content or b""
+                resp_trunc = False
+            else:
+                new_status = int(fwd_env.get("status_code") or flow.response.status_code)
+                new_reason = str(fwd_env.get("reason") or "")[:128]
+                new_hdrs = [(str(p[0]), str(p[1])) for p in (fwd_env.get("headers") or [])]
+                new_b64 = str(fwd_env.get("body_b64") or "")
+                new_body = base64.b64decode(new_b64, validate=True) if new_b64 else b""
+                bad_resp = (
+                    not (100 <= new_status <= 599)
+                    or len(new_body) > self._settings.max_capture_bytes
+                    or any(ord(c) < 0x20 or ord(c) == 0x7F for c in new_reason)
+                    or any(
+                        not k
+                        or not all(ch in _RESP_TOKEN_CHARS for ch in k)
+                        or k.lower() == "transfer-encoding"
+                        or any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in v)
+                        for k, v in new_hdrs
+                    )
+                )
+                if bad_resp:
+                    flow.response = make_json_error(503, "INTERCEPT_INVALID", "Edited response failed validation and was dropped.")
+                    resp_hdrs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in flow.response.headers.fields]
+                    resp_body = flow.response.raw_content or b""
+                    resp_trunc = False
+                else:
+                    filtered = [(k, v) for k, v in new_hdrs if k.lower() != "content-length"]
+                    filtered.append(("content-length", str(len(new_body))))
+                    flow.response.status_code = new_status
+                    flow.response.reason = new_reason
+                    flow.response.headers = http.Headers([(k.encode("latin-1"), v.encode("latin-1")) for k, v in filtered])
+                    flow.response.raw_content = new_body
+                    _strip_mitmproxy_headers(flow.response.headers)
+                    resp_hdrs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in flow.response.headers.fields]
+                    resp_body = new_body
+                    resp_trunc = bool(fwd_env.get("truncated", False))
+
         mime = flow.response.headers.get("content-type", "")
         mime_base = mime.split(";", 1)[0].strip().lower() if mime else None
         tls_ver = flow.server_conn.tls_version if flow.server_conn else None
@@ -1046,6 +1433,64 @@ class BreachLabProxyAddon:
                         byte_count=len(payload),
                     ),
                 )
+            if pol.intercept.intercept_ws_messages:
+                ws_kind = "ws_client_to_server" if msg.from_client else "ws_server_to_client"
+                ws_op = "text" if msg.is_text else "binary"
+                ws_env = {
+                    "v": 1,
+                    "kind": ws_kind,
+                    "opcode": ws_op,
+                    "payload_b64": base64.b64encode(payload).decode("ascii") if payload else "",
+                }
+                fwd_ok, fwd_env, ic_code, _ic_status, _ic_msg = await self._await_intercept_decision(
+                    conn_id=cid,
+                    proxy_secret=ws_state.proxy_secret,
+                    project_id=ws_state.project_id,
+                    item_kind=ws_kind,
+                    method=None,
+                    target_host=ws_state.host,
+                    target_port=ws_state.port,
+                    scheme=ws_state.canon_url.scheme,
+                    raw_url=f"{ws_state.canon_url.scheme}://{ws_state.host}:{ws_state.port}{ws_state.canon_url.raw_path or ws_state.canon_url.path}",
+                    scope_hash=pol.snapshot.current_scope_hash,
+                    authz_id=pol.snapshot.authorizations[0].authorization_id if pol.snapshot.authorizations else None,
+                    lab_override=False,
+                    envelope=ws_env,
+                    hold_timeout_s=pol.intercept.hold_timeout_seconds,
+                )
+                if not fwd_ok or fwd_env is None:
+                    msg.drop()
+                    if ic_code in {"KILL_SWITCH_ACTIVE", "INTERCEPT_EXPIRED", "DROPPED", "INTERCEPT_UNAVAILABLE", "PROXY_CREDENTIAL_INVALID"}:
+                        msg.kill()
+                        self._active_ws.pop(cid, None)
+                        self._state.release_lease(ws_state.lease)
+                        force_close_conn_id(cid)
+                    return
+                new_b64 = str(fwd_env.get("payload_b64") or "")
+                new_payload = base64.b64decode(new_b64, validate=True) if new_b64 else b""
+                if len(new_payload) > self._settings.max_ws_frame_bytes:
+                    msg.drop()
+                    return
+                # Re-check live policy & budget before releasing edited/held WS frame.
+                await loop.run_in_executor(None, self._state.assert_not_stopped_live, ws_state.project_id)
+                await loop.run_in_executor(None, self._state.authenticate, ws_state.proxy_secret)
+                re_pol = await loop.run_in_executor(None, self._state.get_policy, ws_state.proxy_secret, ws_state.project_id)
+                if _matches_passthrough_host_port(ws_state.host, ws_state.port, re_pol.snapshot.passthrough_rules):
+                    raise ScopeViolationError("Target moved to pass-through list.")
+                re_guard = FailClosedStateGuard(_LivePolicyProvider(lambda _pid: re_pol))
+                re_guard.assert_authorized(re_pol.snapshot, mode="proxy")
+                evaluate_scope(ws_state.canon_url, re_pol.snapshot.scope_rules)
+                if msg.from_client and len(new_payload) > len(payload):
+                    await loop.run_in_executor(
+                        None,
+                        lambda: self._state.reserve_ws_frame_budget(
+                            project_id=ws_state.project_id,
+                            conn_id=ws_state.conn_id,
+                            byte_count=len(new_payload) - len(payload),
+                        ),
+                    )
+                payload = new_payload
+                msg.content = new_payload
             ws_state.seq_no += 1
             self._state.enqueue_ws_message(
                 WsMessageJob(
@@ -1097,6 +1542,7 @@ class BreachLabProxyAddon:
 
     def client_disconnected(self, client: Any) -> None:
         cid = client.id
+        self._cancel_conn_intercepts(cid)
         self._conn_secret.pop(cid, None)
         self._conn_auth.pop(cid, None)
         self._conn_hp.pop(cid, None)

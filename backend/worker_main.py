@@ -16,10 +16,13 @@ from app.db.session import DatabaseConfig, build_engine
 from app.workers.audit_checkpoint_exporter import AppendOnlyFileCheckpointSink, export_signed_checkpoint
 from app.workers.audit_verifier import run_audit_integrity_check
 from app.workers.authz_expiry import sweep_expired_authorizations
+from app.workers.history_retention import run_history_retention_purge
+from app.workers.intercept_expiry import sweep_expired_intercept_items
 
 HEARTBEAT_PATH = Path("/tmp/worker.heartbeat")
 POLL_SECONDS = 1.0
 AUDIT_VERIFY_INTERVAL_SECONDS = 86400.0
+RETENTION_PURGE_INTERVAL_SECONDS = 86400.0
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("breachlab.worker")
@@ -75,6 +78,7 @@ def main() -> int:
         max_overflow=2,
     )
     last_audit_verify: float | None = None
+    last_retention_purge: float | None = None
     last_checkpoint_export: float | None = None
     checkpoint_sink = (
         AppendOnlyFileCheckpointSink(settings.audit_checkpoint_export_dir)
@@ -110,12 +114,22 @@ def main() -> int:
                     sweep_expired_authorizations(engine, rclient)
                 except Exception:
                     logger.warning("Authorization expiry sweep encountered an error.")
+                try:
+                    sweep_expired_intercept_items(engine, rclient)
+                except Exception:
+                    logger.warning("Intercept expiry sweep encountered an error.")
                 if last_audit_verify is None or (now - last_audit_verify >= AUDIT_VERIFY_INTERVAL_SECONDS):
                     try:
                         run_audit_integrity_check(engine, hmac_salt=settings.audit_hmac_key)
                     except Exception:
                         logger.warning("Scheduled audit integrity check encountered an error.")
                     last_audit_verify = now
+                if last_retention_purge is None or (now - last_retention_purge >= RETENTION_PURGE_INTERVAL_SECONDS):
+                    try:
+                        run_history_retention_purge(engine, rclient, settings)
+                    except Exception:
+                        logger.warning("Scheduled history retention purge encountered an error.")
+                    last_retention_purge = now
                 if checkpoint_sink is not None and (
                     last_checkpoint_export is None
                     or (now - last_checkpoint_export >= settings.audit_checkpoint_interval_seconds)

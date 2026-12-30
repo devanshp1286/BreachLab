@@ -186,6 +186,14 @@ class ProxyHistory(Base):
             name="ck_proxy_history_body_parse_status",
         ),
         CheckConstraint("cardinality(tags) <= 20", name="ck_proxy_history_tags_cap"),
+        CheckConstraint(
+            "request_sha256 IS NULL OR request_sha256 ~ '^[0-9a-f]{64}$'",
+            name="ck_proxy_history_req_sha256",
+        ),
+        CheckConstraint(
+            "response_sha256 IS NULL OR response_sha256 ~ '^[0-9a-f]{64}$'",
+            name="ck_proxy_history_resp_sha256",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -225,6 +233,8 @@ class ProxyHistory(Base):
     key_id: Mapped[str] = mapped_column(Text, ForeignKey("encryption_keys.key_id"), nullable=False)
     request_blob_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     response_blob_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    request_sha256: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
+    response_sha256: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
     request_preview_redacted: Mapped[str | None] = mapped_column(Text, nullable=True)
     response_preview_redacted: Mapped[str | None] = mapped_column(Text, nullable=True)
     search_text_redacted: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -263,6 +273,10 @@ class ProxyWsMessage(Base):
             "'malformed', 'oversized', 'xml_blocked')",
             name="ck_proxy_ws_body_parse_status",
         ),
+        CheckConstraint(
+            "payload_sha256 IS NULL OR payload_sha256 ~ '^[0-9a-f]{64}$'",
+            name="ck_proxy_ws_payload_sha256",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -276,6 +290,7 @@ class ProxyWsMessage(Base):
     body_parse_status: Mapped[str] = mapped_column(Text, nullable=False, default="parsed")
     key_id: Mapped[str] = mapped_column(Text, ForeignKey("encryption_keys.key_id"), nullable=False)
     blob_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload_sha256: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
     preview_redacted: Mapped[str | None] = mapped_column(Text, nullable=True)
     search_text_redacted: Mapped[str] = mapped_column(Text, nullable=False, default="")
     search_tsv: Mapped[str] = mapped_column(

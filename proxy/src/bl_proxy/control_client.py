@@ -112,9 +112,12 @@ class InternalControlClient:
         *,
         proxy_secret: str | None = None,
         payload: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+        retry_on_timeout: bool = True,
     ) -> dict[str, Any]:
         if not path.startswith("/internal/v1/"):
             raise ValueError("InternalControlClient may only call /internal/v1/* endpoints.")
+        req_timeout = self._timeout_s if timeout_s is None else timeout_s
         hdrs: dict[str, str] = {
             "X-BreachLab-Service-Token": self._settings.proxy_control_token,
             "Connection": "keep-alive",
@@ -129,6 +132,12 @@ class InternalControlClient:
         last_exc: Exception | None = None
         for attempt in range(2):
             conn = self._acquire(force_fresh=(attempt > 0))
+            conn.timeout = req_timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(req_timeout)
+                except OSError:
+                    pass
             healthy = False
             try:
                 conn.request(method, path, body=raw_body, headers=hdrs)
@@ -151,7 +160,7 @@ class InternalControlClient:
             except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
                 last_exc = exc
                 healthy = False
-                if attempt == 0:
+                if attempt == 0 and (retry_on_timeout or not isinstance(exc, TimeoutError)):
                     continue
             finally:
                 self._release(conn, healthy=healthy)
@@ -163,13 +172,20 @@ class InternalControlClient:
         )
 
     def ping_health(self) -> dict[str, Any]:
-        return self._request("GET", "/internal/v1/health")
+        return self._request("GET", "/internal/v1/health", timeout_s=1.5, retry_on_timeout=False)
 
     def verify_credential(self, proxy_secret: str) -> dict[str, Any]:
-        return self._request("POST", "/internal/v1/auth/verify", proxy_secret=proxy_secret, payload={})
+        return self._request(
+            "POST",
+            "/internal/v1/auth/verify",
+            proxy_secret=proxy_secret,
+            payload={},
+            timeout_s=1.5,
+            retry_on_timeout=False,
+        )
 
     def get_policy(self, proxy_secret: str) -> dict[str, Any]:
-        return self._request("GET", "/internal/v1/policy", proxy_secret=proxy_secret)
+        return self._request("GET", "/internal/v1/policy", proxy_secret=proxy_secret, timeout_s=1.5, retry_on_timeout=False)
 
     def fetch_ca_material(self, proxy_secret: str, project_id: str) -> dict[str, Any]:
         return self._request("GET", f"/internal/v1/projects/{project_id}/ca-material", proxy_secret=proxy_secret)
@@ -297,4 +313,47 @@ class InternalControlClient:
                 "aborted_intercept": aborted_intercept,
                 "elapsed_ms": elapsed_ms,
             },
+        )
+
+    def enqueue_intercept_item(
+        self,
+        *,
+        proxy_secret: str,
+        item_kind: str,
+        method: str | None,
+        target_host: str,
+        target_port: int,
+        scheme: str,
+        raw_url: str,
+        scope_hash_at_capture: str,
+        authz_id: str | None,
+        lab_override: bool,
+        content_type: str,
+        payload_bytes: bytes,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/internal/v1/intercept/items",
+            proxy_secret=proxy_secret,
+            payload={
+                "item_kind": item_kind,
+                "method": method,
+                "target_host": target_host,
+                "target_port": int(target_port),
+                "scheme": scheme,
+                "raw_url": raw_url[:8192],
+                "scope_hash_at_capture": scope_hash_at_capture,
+                "authz_id": authz_id,
+                "lab_override": bool(lab_override),
+                "content_type": content_type,
+                "content_encoding": None,
+                "payload_b64": base64.b64encode(payload_bytes).decode("ascii"),
+            },
+        )
+
+    def get_intercept_decision(self, *, proxy_secret: str, item_id: str) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            f"/internal/v1/intercept/items/{item_id}/decision",
+            proxy_secret=proxy_secret,
         )

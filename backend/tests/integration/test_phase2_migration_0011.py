@@ -206,7 +206,7 @@ class Phase2Migration0011Tests(unittest.TestCase):
 
     def test_01_upgrade_preserves_existing_data_and_roundtrips_downgrade(self) -> None:
         ver = _psql_super("SELECT version_num FROM public.alembic_version LIMIT 1;").stdout.decode().strip()
-        self.assertEqual(ver, "0012")
+        self.assertEqual(ver, "0013")
         self.assertEqual(int(_psql_super("SELECT count(*) FROM public.users;").stdout.decode().strip()), self.pre_users + 6)
         self.assertEqual(int(_psql_super("SELECT count(*) FROM public.projects;").stdout.decode().strip()), self.pre_projects + 2)
         self.assertEqual(int(_psql_super("SELECT count(*) FROM public.audit_events;").stdout.decode().strip()), self.pre_audit)
@@ -256,7 +256,7 @@ class Phase2Migration0011Tests(unittest.TestCase):
                 "head",
             ]
         )
-        self.assertEqual(_psql_super("SELECT version_num FROM public.alembic_version LIMIT 1;").stdout.decode().strip(), "0012")
+        self.assertEqual(_psql_super("SELECT version_num FROM public.alembic_version LIMIT 1;").stdout.decode().strip(), "0013")
 
     def test_02_force_rls_and_least_privilege_grants_on_all_7_tables(self) -> None:
         tables = (

@@ -700,7 +700,9 @@ class MitmproxyPartBAndDurabilityTests(unittest.TestCase):
                 "            break\n"
                 "except OSError:\n"
                 "    pass\n"
-                "print(f'PT_CLOSED_AT:{time.monotonic() - t0:.3f}', flush=True)\n"
+                "t_close_mono = time.monotonic()\n"
+                "print(f'PT_CLOSED_AT:{t_close_mono - t0:.3f}', flush=True)\n"
+                "print(f'PT_CLOSED_MONO:{t_close_mono:.6f}', flush=True)\n"
                 "ts.close()"
             ),
         )
@@ -722,18 +724,42 @@ class MitmproxyPartBAndDurabilityTests(unittest.TestCase):
                     raise AssertionError(f"PT client exited early: {proc.stderr.read()}")
             self.assertTrue(seen_open)
 
-            # Remove pass-through rule in DB & publish passthrough_updated!
-            t_rem = time.monotonic()
-            _psql_super(f"DELETE FROM public.passthrough_rules WHERE project_id = '{pid}' AND host_pattern = 'pt-real.internal';")
-            _run(["docker", "run", "--rm", "--network", NET, "-v", f"{self._td / 'secrets' / 'redis_password'}:/run/secrets/pw:ro",
-                  PROXY_IMG, "python", "-c",
-                  f"import json, redis; r=redis.Redis(host='{REDIS_IP}', port=6379, username='breachlab_app', password=open('/run/secrets/pw').read().strip()); "
-                  f"r.publish('scope:events', json.dumps({{'type': 'passthrough_updated', 'project_id': '{pid}'}}))"])
+            # Remove pass-through rule in DB, record monotonic commit timestamp immediately after COMMIT,
+            # then publish passthrough_updated from the already-running INTAPI container (matching scope.py).
+            mitm_p0 = _run(["docker", "logs", MITM_NAME], check=False)
+            mitm_before = len((mitm_p0.stdout + "\n" + mitm_p0.stderr).splitlines())
+            del_pub_out = _run([
+                "docker", "exec", INTAPI_NAME, "python", "-c",
+                textwrap.dedent(
+                    f"""
+                    import json, time, uuid, redis
+                    from sqlalchemy import text
+                    from app.config import Settings
+                    from app.db.rls import set_rls_context
+                    from app.db.session import DatabaseConfig, build_engine
+                    s = Settings.load()
+                    engine = build_engine(DatabaseConfig(s.postgres_host, s.postgres_port, s.postgres_db, s.postgres_user, s.postgres_password))
+                    r = redis.Redis(host=s.redis_host, port=s.redis_port, username=s.redis_username, password=s.redis_password, decode_responses=True)
+                    with engine.begin() as conn:
+                        set_rls_context(conn, project_id=uuid.UUID('{pid}'), platform_role='admin')
+                        conn.execute(text("DELETE FROM public.passthrough_rules WHERE project_id = CAST(:p AS pg_catalog.uuid) AND host_pattern = 'pt-real.internal'"), {{'p': '{pid}'}})
+                    t_commit = time.monotonic()
+                    r.publish('scope:events', json.dumps({{'type': 'passthrough_updated', 'project_id': '{pid}'}}))
+                    print(f'PT_COMMIT_MONO:{{t_commit:.6f}}', flush=True)
+                    """
+                ),
+            ]).stdout
+            commit_mono = float([ln for ln in del_pub_out.splitlines() if ln.startswith("PT_COMMIT_MONO:")][-1].split(":", 1)[1])
             rest_out, err_out = proc.communicate(timeout=10.0)
-            rem_dt = time.monotonic() - t_rem
             self.assertEqual(proc.returncode, 0, err_out)
-            self.assertIn("PT_CLOSED_AT:", rest_out)
-            self.assertLessEqual(rem_dt, 5.0, f"PT removal took {rem_dt:.2f}s (> 5s)")
+            self.assertIn("PT_CLOSED_MONO:", rest_out)
+            close_mono = float([ln for ln in rest_out.splitlines() if ln.startswith("PT_CLOSED_MONO:")][-1].split(":", 1)[1])
+            rem_dt = close_mono - commit_mono
+            mitm_p1 = _run(["docker", "logs", MITM_NAME], check=False)
+            mitm_after_lines = (mitm_p1.stdout + "\n" + mitm_p1.stderr).splitlines()[mitm_before:]
+            close_src = next((ln for ln in reversed(mitm_after_lines) if "PT_CLOSED source=" in ln), "unknown")
+            print(f"\n[Task 6B PT removal] commit_to_close_s={rem_dt:.4f} src={close_src}", flush=True)
+            self.assertLessEqual(rem_dt, 5.0, f"PT removal took {rem_dt:.3f}s (> 5s) src={close_src}")
 
             # Verify ZERO pass-through rows stored in proxy_history!
             pt_rows = int(_psql_super(f"SELECT count(*) FROM public.proxy_history WHERE host LIKE 'pt-%' AND project_id = '{pid}';").stdout.strip())
@@ -1280,7 +1306,9 @@ class MitmproxyPartBAndDurabilityTests(unittest.TestCase):
                         if not d: break
                 except OSError:
                     pass
-                print(f'WS_CLOSED:{{time.monotonic() - t0:.3f}}', flush=True)
+                t_cl = time.monotonic()
+                print(f'WS_CLOSED:{{t_cl - t0:.3f}}', flush=True)
+                print(f'WS_CLOSED_MONO:{{t_cl:.6f}}', flush=True)
                 s.close()
                 """
             )
@@ -1333,13 +1361,31 @@ class MitmproxyPartBAndDurabilityTests(unittest.TestCase):
         )
         try:
             self.assertIn("WS_OPEN", ws2.stdout.readline())
-            t_rev = time.monotonic()
-            _psql_super(f"UPDATE public.proxy_credentials SET revoked_at = now() WHERE id = '{cid1}';")
+            rev_out = _run([
+                "docker", "exec", INTAPI_NAME, "python", "-c",
+                textwrap.dedent(
+                    f"""
+                    import time, uuid
+                    from sqlalchemy import text
+                    from app.config import Settings
+                    from app.db.rls import set_rls_context
+                    from app.db.session import DatabaseConfig, build_engine
+                    s = Settings.load()
+                    engine = build_engine(DatabaseConfig(s.postgres_host, s.postgres_port, s.postgres_db, s.postgres_user, s.postgres_password))
+                    with engine.begin() as conn:
+                        set_rls_context(conn, project_id=uuid.UUID('{pid}'), platform_role='admin')
+                        conn.execute(text("UPDATE public.proxy_credentials SET revoked_at = now() WHERE id = CAST(:id AS pg_catalog.uuid)"), {{'id': '{cid1}'}})
+                    print(f'REV_COMMIT_MONO:{{time.monotonic():.6f}}', flush=True)
+                    """
+                ),
+            ]).stdout
+            rev_commit_mono = float([ln for ln in rev_out.splitlines() if ln.startswith("REV_COMMIT_MONO:")][-1].split(":", 1)[1])
             out2, err2 = ws2.communicate(timeout=10.0)
-            rev_dt = time.monotonic() - t_rev
             self.assertEqual(ws2.returncode, 0, err2)
-            self.assertIn("WS_CLOSED:", out2)
-            self.assertLessEqual(rev_dt, 5.0, f"Lost revocation pub/sub took {rev_dt:.2f}s")
+            self.assertIn("WS_CLOSED_MONO:", out2)
+            rev_close_mono = float([ln for ln in out2.splitlines() if ln.startswith("WS_CLOSED_MONO:")][-1].split(":", 1)[1])
+            rev_dt = rev_close_mono - rev_commit_mono
+            self.assertLessEqual(rev_dt, 5.0, f"Lost revocation pub/sub took {rev_dt:.3f}s")
             self.assertEqual(_http_status("target.internal", c1), 407)
         finally:
             ws2.kill()

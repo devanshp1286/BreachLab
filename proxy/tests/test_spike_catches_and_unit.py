@@ -413,6 +413,50 @@ class SpikeCatchRegressionTests(unittest.TestCase):
             with self.assertRaises(StateUnavailableError):
                 coord.try_get_policy_cached("p1")
 
+    def test_history_capacity_updated_event_sets_and_clears_block(self) -> None:
+        import base64
+        import tempfile
+        from bl_proxy.ca_store import ProjectCACache
+        from bl_proxy.config import ProxySettings
+        from bl_proxy.control_client import ControlPlaneError
+        from bl_proxy.state_sync import ProxyStateCoordinator
+
+        with tempfile.TemporaryDirectory() as td:
+            sec = Path(td)
+            tok = base64.b64encode(os.urandom(32)).decode("ascii")
+            pw = os.urandom(32).hex()
+            for name, content in (
+                ("proxy_control_token", tok),
+                ("redis_proxy_password", pw),
+                ("internal_mtls_ca_cert", "DUMMY-CERT"),
+                ("proxy_mtls_client_cert", "DUMMY-CERT"),
+                ("proxy_mtls_client_key", "DUMMY-KEY"),
+            ):
+                p = sec / name
+                p.write_text(content, encoding="utf-8")
+                os.chmod(p, 0o400)
+            cfg = ProxySettings.load({"SECRETS_DIR": str(sec), "INTERNAL_API_URL": "https://internal-api:8001"})
+
+            class _FakeCtrl:
+                pass
+
+            coord = ProxyStateCoordinator(
+                cfg,
+                _FakeCtrl(),  # type: ignore[arg-type]
+                ProjectCACache(),
+                on_abort_project=lambda *_: 0,
+                on_abort_all=lambda *_: 0,
+            )
+            coord._accepting = True
+            coord._handle_event({"type": "history_capacity_updated", "project_id": "p1", "blocked": True})
+            with self.assertRaises(ControlPlaneError) as cm:
+                coord.check_can_forward("p1")
+            self.assertEqual(cm.exception.error_code, "HISTORY_CAPACITY_FULL")
+            coord.check_can_forward("p2")  # Other project unaffected.
+
+            coord._handle_event({"type": "history_capacity_updated", "project_id": "p1", "blocked": False})
+            coord.check_can_forward("p1")  # Cleared immediately after deletion frees space.
+
 
 if __name__ == "__main__":
     unittest.main()

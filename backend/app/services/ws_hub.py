@@ -311,6 +311,37 @@ class WebSocketHub:
                                 "expires_at": event.get("expires_at"),
                             },
                         )
+                    elif etype == "intercept_item_resolved" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "intercept.item_resolved",
+                                "project_id": event["project_id"],
+                                "item_id": event.get("item_id"),
+                                "status": event.get("status"),
+                                "decision": event.get("decision"),
+                            },
+                        )
+                    elif etype == "intercept_queue_full" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "intercept.queue_full",
+                                "project_id": event["project_id"],
+                                "queue_cap": event.get("queue_cap"),
+                            },
+                        )
+                    elif etype == "intercept_settings_updated" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "intercept.settings_updated",
+                                "project_id": event["project_id"],
+                                "intercept_http_requests": bool(event.get("intercept_http_requests", False)),
+                                "intercept_http_responses": bool(event.get("intercept_http_responses", False)),
+                                "intercept_ws_messages": bool(event.get("intercept_ws_messages", False)),
+                            },
+                        )
                     elif etype == "proxy_abort_acknowledged" and isinstance(event.get("project_id"), str):
                         await self.broadcast_room(
                             f"project:{event['project_id']}",
@@ -322,6 +353,17 @@ class WebSocketHub:
                                 "elapsed_ms": event.get("elapsed_ms"),
                             },
                         )
+                    elif (
+                        etype
+                        in {
+                            "history.capacity_warning",
+                            "history.capacity_blocked",
+                            "history.capacity_resumed",
+                            "history.items_deleted",
+                        }
+                        and isinstance(event.get("project_id"), str)
+                    ):
+                        await self.broadcast_room(f"project:{event['project_id']}", event)
             except asyncio.CancelledError:
                 break
             except Exception as exc:

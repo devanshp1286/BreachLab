@@ -653,7 +653,7 @@ class Task2DatabaseSecurityTests(unittest.TestCase):
             "SELECT version_num FROM public.alembic_version;",
             db="breachlab",
         )
-        self.assertEqual(ver.stdout.strip(), "0012")
+        self.assertEqual(ver.stdout.strip(), "0013")
 
         res = _psql_role(
             "app_rw",

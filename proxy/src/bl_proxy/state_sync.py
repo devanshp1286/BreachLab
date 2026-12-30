@@ -256,12 +256,23 @@ class VerifiedProxyAuth:
 
 
 @dataclass(frozen=True, slots=True)
+class InterceptConfig:
+    intercept_http_requests: bool = False
+    intercept_http_responses: bool = False
+    intercept_ws_messages: bool = False
+    queue_soft_cap: int = 100
+    queue_hard_cap: int = 500
+    hold_timeout_seconds: int = 120
+
+
+@dataclass(frozen=True, slots=True)
 class PolicyRecord:
     snapshot: ProjectPolicySnapshot
     allow_invalid_upstream_tls: bool
     capacity_blocked: bool
     active_ca_id: str | None
     fetched_mono: float
+    intercept: InterceptConfig = field(default_factory=InterceptConfig)
 
 
 @dataclass
@@ -424,12 +435,22 @@ def _build_snapshot(data: dict[str, Any]) -> PolicyRecord:
     )
     hist_cap = data.get("history_capacity") or {}
     active_ca = data.get("active_ca") or {}
+    ic_raw = data.get("intercept_settings") or {}
+    ic_cfg = InterceptConfig(
+        intercept_http_requests=bool(ic_raw.get("intercept_http_requests", False)),
+        intercept_http_responses=bool(ic_raw.get("intercept_http_responses", False)),
+        intercept_ws_messages=bool(ic_raw.get("intercept_ws_messages", False)),
+        queue_soft_cap=int(ic_raw.get("queue_soft_cap", 100)),
+        queue_hard_cap=int(ic_raw.get("queue_hard_cap", 500)),
+        hold_timeout_seconds=int(ic_raw.get("hold_timeout_seconds", 120)),
+    )
     return PolicyRecord(
         snapshot=snap,
         allow_invalid_upstream_tls=bool(data.get("allow_invalid_upstream_tls", False)),
         capacity_blocked=bool(hist_cap.get("capacity_blocked", False)),
         active_ca_id=str(active_ca["ca_id"]) if active_ca.get("ca_id") else None,
         fetched_mono=time.monotonic(),
+        intercept=ic_cfg,
     )
 
 
@@ -724,7 +745,7 @@ class ProxyStateCoordinator:
                     count = self._on_abort_project(proj_id, "stop_all_project")
                     self._send_ack_for_project(proj_id, "stop_all_project", count)
             return
-        if etype in {"scope_invalidated", "scope_tightened", "passthrough_updated"} and pid:
+        if etype in {"scope_invalidated", "scope_tightened", "passthrough_updated", "intercept_settings_updated"} and pid:
             self.invalidate_project(pid)
             if etype == "scope_invalidated":
                 self._on_abort_project(pid, "scope_invalidated")
@@ -759,6 +780,15 @@ class ProxyStateCoordinator:
             return
         if etype == "tls_settings_updated" and pid:
             self.invalidate_project(pid)
+            return
+        if etype == "history_capacity_updated" and pid:
+            blocked = bool(event.get("blocked", True))
+            with self._lock:
+                if blocked:
+                    self._capacity_blocked.add(pid)
+                else:
+                    self._capacity_blocked.discard(pid)
+                self._policy_cache.pop(pid, None)
 
     def _send_ack_for_project(self, project_id: str, trigger: str, aborted_http: int) -> None:
         with self._lock:
@@ -812,7 +842,7 @@ class ProxyStateCoordinator:
             if cached is not None and (now_mono - cached[1]) < self._settings.policy_cache_ttl_s:
                 rec = cached[0]
                 if blocked_local and not rec.capacity_blocked:
-                    return PolicyRecord(rec.snapshot, rec.allow_invalid_upstream_tls, True, rec.active_ca_id, rec.fetched_mono)
+                    return PolicyRecord(rec.snapshot, rec.allow_invalid_upstream_tls, True, rec.active_ca_id, rec.fetched_mono, rec.intercept)
                 return rec
         return None
 
@@ -832,6 +862,7 @@ class ProxyStateCoordinator:
                 cached = self._auth_cache.get(digest)
                 if cached is not None and (now_mono - cached[1]) < self._settings.auth_cache_ttl_s:
                     return cached[0]
+            fetch_started = time.monotonic()
             data = self._control.verify_credential(proxy_secret)
             auth = VerifiedProxyAuth(
                 credential_id=str(data["credential_id"]),
@@ -844,7 +875,7 @@ class ProxyStateCoordinator:
                 secret_digest=digest,
             )
             with self._lock:
-                self._auth_cache[digest] = (auth, time.monotonic())
+                self._auth_cache[digest] = (auth, fetch_started)
                 self._last_project_secret[auth.project_id] = proxy_secret
             return auth
 
@@ -858,7 +889,7 @@ class ProxyStateCoordinator:
             if cached is not None and (now_mono - cached[1]) < self._settings.policy_cache_ttl_s:
                 rec = cached[0]
                 if blocked_local and not rec.capacity_blocked:
-                    return PolicyRecord(rec.snapshot, rec.allow_invalid_upstream_tls, True, rec.active_ca_id, rec.fetched_mono)
+                    return PolicyRecord(rec.snapshot, rec.allow_invalid_upstream_tls, True, rec.active_ca_id, rec.fetched_mono, rec.intercept)
                 return rec
             sf_lock = self._policy_inflight.setdefault(project_id, threading.Lock())
         with sf_lock:
@@ -869,12 +900,13 @@ class ProxyStateCoordinator:
                 if cached is not None and (now_mono - cached[1]) < self._settings.policy_cache_ttl_s:
                     rec = cached[0]
                     if blocked_local and not rec.capacity_blocked:
-                        return PolicyRecord(rec.snapshot, rec.allow_invalid_upstream_tls, True, rec.active_ca_id, rec.fetched_mono)
+                        return PolicyRecord(rec.snapshot, rec.allow_invalid_upstream_tls, True, rec.active_ca_id, rec.fetched_mono, rec.intercept)
                     return rec
+            fetch_started = time.monotonic()
             data = self._control.get_policy(proxy_secret)
             rec = _build_snapshot(data)
             with self._lock:
-                self._policy_cache[project_id] = (rec, time.monotonic())
+                self._policy_cache[project_id] = (rec, fetch_started)
                 if rec.capacity_blocked:
                     self._capacity_blocked.add(project_id)
                 else:

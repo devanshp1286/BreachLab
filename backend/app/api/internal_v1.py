@@ -398,6 +398,7 @@ def post_history(
     auth: tuple[VerifiedProxyCredential, str] = Depends(require_proxy_credential),
     settings: Settings = Depends(_get_settings),
     engine: Engine = Depends(_get_engine),
+    rclient: redis.Redis = Depends(_get_redis_sync),
 ) -> dict[str, object]:
     cred, _secret = auth
     try:
@@ -424,6 +425,7 @@ def post_history(
             scope_rule_id=payload.scope_rule_id,
             authz_id=payload.authz_id,
             lab_override=payload.lab_override,
+            rclient=rclient,
         )
     except AppError:
         raise
@@ -438,6 +440,7 @@ def post_history_begin_batch(
     auth: tuple[VerifiedProxyCredential, str] = Depends(require_proxy_credential),
     settings: Settings = Depends(_get_settings),
     engine: Engine = Depends(_get_engine),
+    rclient: redis.Redis = Depends(_get_redis_sync),
 ) -> dict[str, object]:
     cred, _secret = auth
     try:
@@ -460,7 +463,7 @@ def post_history_begin_batch(
             }
             for it in payload.items
         ]
-        return persist_proxy_history_begin_batch(engine, settings, cred=cred, items=items)
+        return persist_proxy_history_begin_batch(engine, settings, cred=cred, items=items, rclient=rclient)
     except AppError:
         raise
     except Exception as exc:
@@ -474,6 +477,7 @@ def post_history_complete_batch(
     auth: tuple[VerifiedProxyCredential, str] = Depends(require_proxy_credential),
     settings: Settings = Depends(_get_settings),
     engine: Engine = Depends(_get_engine),
+    rclient: redis.Redis = Depends(_get_redis_sync),
 ) -> dict[str, object]:
     cred, _secret = auth
     try:
@@ -493,7 +497,7 @@ def post_history_complete_batch(
             }
             for it in payload.items
         ]
-        return persist_proxy_history_complete_batch(engine, settings, cred=cred, items=items)
+        return persist_proxy_history_complete_batch(engine, settings, cred=cred, items=items, rclient=rclient)
     except AppError:
         raise
     except Exception as exc:
@@ -507,6 +511,7 @@ def post_ws_messages_batch(
     auth: tuple[VerifiedProxyCredential, str] = Depends(require_proxy_credential),
     settings: Settings = Depends(_get_settings),
     engine: Engine = Depends(_get_engine),
+    rclient: redis.Redis = Depends(_get_redis_sync),
 ) -> dict[str, object]:
     cred, _secret = auth
     try:
@@ -521,7 +526,7 @@ def post_ws_messages_batch(
             }
             for it in payload.items
         ]
-        return persist_proxy_ws_messages_batch(engine, settings, cred=cred, items=items)
+        return persist_proxy_ws_messages_batch(engine, settings, cred=cred, items=items, rclient=rclient)
     except AppError:
         raise
     except Exception as exc:
@@ -535,6 +540,7 @@ def post_ws_message(
     auth: tuple[VerifiedProxyCredential, str] = Depends(require_proxy_credential),
     settings: Settings = Depends(_get_settings),
     engine: Engine = Depends(_get_engine),
+    rclient: redis.Redis = Depends(_get_redis_sync),
 ) -> dict[str, object]:
     cred, _secret = auth
     try:
@@ -548,6 +554,7 @@ def post_ws_message(
             opcode=payload.opcode,
             compressed=payload.compressed,
             payload_b64=payload.payload_b64,
+            rclient=rclient,
         )
     except AppError:
         raise

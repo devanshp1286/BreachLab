@@ -37,4 +37,4 @@ RUN mkdir -p /etc/breachlab/mitm_conf && \
 USER 1000:1000
 EXPOSE 8888
 
-CMD ["python", "-m", "bl_proxy.main", "--listen-host", "0.0.0.0", "--listen-port", "8888", "--set", "confdir=/etc/breachlab/mitm_conf", "--set", "connection_strategy=lazy", "--set", "upstream_cert=false", "--set", "ssl_insecure=false", "--set", "http2=true", "--set", "websocket=true", "--set", "anticomp=false", "--set", "termlog_verbosity=warn", "-s", "/opt/bl_proxy/addon_loader.py"]
+CMD ["python", "-m", "bl_proxy.main", "--listen-host", "0.0.0.0", "--listen-port", "8888", "--set", "confdir=/etc/breachlab/mitm_conf", "--set", "connection_strategy=lazy", "--set", "upstream_cert=false", "--set", "ssl_insecure=false", "--set", "http2=true", "--set", "websocket=true", "--set", "anticomp=false", "--set", "termlog_verbosity=warn", "--set", "flow_detail=0", "-s", "/opt/bl_proxy/addon_loader.py"]

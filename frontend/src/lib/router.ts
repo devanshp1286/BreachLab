@@ -9,6 +9,9 @@ export type RouteMatch =
   | { name: "project_overview"; projectId: string }
   | { name: "project_scope"; projectId: string }
   | { name: "project_authorizations"; projectId: string }
+  | { name: "project_proxy"; projectId: string }
+  | { name: "project_intercept"; projectId: string }
+  | { name: "project_history"; projectId: string }
   | { name: "project_audit"; projectId: string }
   | { name: "admin_users" }
   | { name: "admin_lab_targets" }
@@ -27,13 +30,17 @@ export function matchRoute(pathname: string): RouteMatch {
   if (clean === "/admin" || clean === "/admin/users") return { name: "admin_users" };
   if (clean === "/admin/lab-targets") return { name: "admin_lab_targets" };
   if (clean === "/admin/audit") return { name: "admin_audit" };
-  const projSubMatch = /^\/projects\/([^/]+)(?:\/(scope|authorizations|audit))?$/.exec(clean);
+  const projSubMatch =
+    /^\/projects\/([^/]+)(?:\/(scope|authorizations|proxy|intercept|history|audit))?$/.exec(clean);
   if (projSubMatch && UUID_RE.test(projSubMatch[1])) {
     const projectId = projSubMatch[1];
     const sub = projSubMatch[2];
     if (!sub) return { name: "project_overview", projectId };
     if (sub === "scope") return { name: "project_scope", projectId };
     if (sub === "authorizations") return { name: "project_authorizations", projectId };
+    if (sub === "proxy") return { name: "project_proxy", projectId };
+    if (sub === "intercept") return { name: "project_intercept", projectId };
+    if (sub === "history") return { name: "project_history", projectId };
     if (sub === "audit") return { name: "project_audit", projectId };
   }
   return { name: "not_found", path: clean };
@@ -57,6 +64,12 @@ export function routeTitle(route: RouteMatch): string {
       return "Target Scope & Pass-Through | BreachLab";
     case "project_authorizations":
       return "Authorizations & Evidence | BreachLab";
+    case "project_proxy":
+      return "Proxy & CA Setup | BreachLab";
+    case "project_intercept":
+      return "Intercept Queue | BreachLab";
+    case "project_history":
+      return "Proxy History | BreachLab";
     case "project_audit":
       return "Project Audit Log | BreachLab";
     case "admin_users":

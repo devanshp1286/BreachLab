@@ -1,7 +1,14 @@
 import type { ProjectRole } from "../lib/types";
 import { useAuth } from "../state/auth";
 
-export type ProjectTab = "overview" | "scope" | "authorizations" | "audit";
+export type ProjectTab =
+  | "overview"
+  | "scope"
+  | "authorizations"
+  | "proxy"
+  | "intercept"
+  | "history"
+  | "audit";
 
 export function ProjectTabs({
   projectId,
@@ -18,6 +25,7 @@ export function ProjectTabs({
   const isAdmin = me?.platform_role === "admin";
   const isAuditor = me?.platform_role === "auditor";
   const canViewAudit = isAdmin || projectRole === "project_owner";
+  const canIntercept = isAdmin || projectRole === "project_owner" || projectRole === "tester";
 
   const items: Array<{ key: ProjectTab; label: string; href: string }> = [
     { key: "overview", label: "Overview", href: `/projects/${projectId}` },
@@ -34,6 +42,25 @@ export function ProjectTabs({
     label: "Authorizations",
     href: `/projects/${projectId}/authorizations`,
   });
+  if (!isAuditor) {
+    if (canIntercept) {
+      items.push({
+        key: "proxy",
+        label: "Proxy & CA",
+        href: `/projects/${projectId}/proxy`,
+      });
+      items.push({
+        key: "intercept",
+        label: "Intercept",
+        href: `/projects/${projectId}/intercept`,
+      });
+    }
+    items.push({
+      key: "history",
+      label: "History",
+      href: `/projects/${projectId}/history`,
+    });
+  }
   if (canViewAudit) {
     items.push({
       key: "audit",

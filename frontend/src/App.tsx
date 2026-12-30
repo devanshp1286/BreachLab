@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from "react";
 import { useRouter } from "./lib/router";
 import { AuthProvider, useAuth } from "./state/auth";
+import { KillSwitchProvider } from "./state/killSwitch";
 import { AppShell } from "./components/AppShell";
 import { StepUpModal } from "./components/StepUpModal";
 import { LoginPage } from "./pages/LoginPage";
@@ -11,6 +12,9 @@ import { ProjectsPage } from "./pages/ProjectsPage";
 import { ProjectOverviewPage } from "./pages/ProjectOverviewPage";
 import { ScopePage } from "./pages/ScopePage";
 import { AuthorizationsPage } from "./pages/AuthorizationsPage";
+import { ProxyCaPage } from "./pages/ProxyCaPage";
+import { InterceptPage } from "./pages/InterceptPage";
+import { HistoryPage } from "./pages/HistoryPage";
 import { ProjectAuditPage } from "./pages/ProjectAuditPage";
 import { AdminUsersPage } from "./pages/AdminUsersPage";
 import { AdminLabTargetsPage } from "./pages/AdminLabTargetsPage";
@@ -68,6 +72,12 @@ function AppRoutes({
     content = <ScopePage projectId={route.projectId} navigate={navigate} />;
   } else if (route.name === "project_authorizations") {
     content = <AuthorizationsPage projectId={route.projectId} navigate={navigate} />;
+  } else if (route.name === "project_proxy") {
+    content = <ProxyCaPage projectId={route.projectId} navigate={navigate} />;
+  } else if (route.name === "project_intercept") {
+    content = <InterceptPage projectId={route.projectId} navigate={navigate} />;
+  } else if (route.name === "project_history") {
+    content = <HistoryPage projectId={route.projectId} navigate={navigate} />;
   } else if (route.name === "project_audit") {
     content = <ProjectAuditPage projectId={route.projectId} navigate={navigate} />;
   } else if (route.name === "admin_users") {
@@ -99,8 +109,19 @@ function AppRoutes({
     );
   }
 
+  const activeProjectId =
+    route.name === "project_overview" ||
+    route.name === "project_scope" ||
+    route.name === "project_authorizations" ||
+    route.name === "project_proxy" ||
+    route.name === "project_intercept" ||
+    route.name === "project_history" ||
+    route.name === "project_audit"
+      ? route.projectId
+      : null;
+
   return (
-    <>
+    <KillSwitchProvider activeProjectId={activeProjectId}>
       <AppShell pathname={pathname} navigate={navigate}>
         {content}
       </AppShell>
@@ -109,7 +130,7 @@ function AppRoutes({
         onSuccess={(freshCsrf) => resolveStepUp(true, freshCsrf)}
         onCancel={() => resolveStepUp(false)}
       />
-    </>
+    </KillSwitchProvider>
   );
 }
 

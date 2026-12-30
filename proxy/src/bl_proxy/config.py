@@ -90,8 +90,8 @@ class ProxySettings:
     platform_reserved_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
     upstream_extra_ca_cert: Path | None = None
     allow_encoded_traversal: bool = True
-    auth_cache_ttl_s: float = 2.0
-    policy_cache_ttl_s: float = 2.0
+    auth_cache_ttl_s: float = 1.5
+    policy_cache_ttl_s: float = 1.5
     ca_idle_ttl_s: float = 900.0
     max_upload_bytes: int = 10 * 1024 * 1024
     max_capture_bytes: int = 10 * 1024 * 1024

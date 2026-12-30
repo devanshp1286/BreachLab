@@ -150,23 +150,48 @@ def _unregister_transport(conn_id: str, io_obj: mitm_server.ConnectionIO) -> Non
             ADAPTER_STATE.active_by_conn.pop(conn_id, None)
 
 
-def force_close_conn_id(conn_id: str) -> int:
-    """Close BOTH client and upstream transports immediately (Spike Catch #4 regression)."""
-    with ADAPTER_STATE.lock:
-        targets = list(ADAPTER_STATE.active_by_conn.get(conn_id, ()))
-    closed = 0
-    for io_obj in targets:
+def _close_io_obj(io_obj: mitm_server.ConnectionIO) -> None:
+    try:
+        if io_obj.writer is not None:
+            io_obj.writer.close()
+    except Exception:
+        pass
+    if io_obj.handler is not None:
         try:
-            if io_obj.writer is not None:
-                io_obj.writer.close()
-                closed += 1
+            io_obj.handler.cancel()
         except Exception:
             pass
+
+
+def force_close_conn_id(conn_id: str) -> int:
+    """Close BOTH client and upstream transports immediately (thread-safe; Spike Catch #4)."""
+    with ADAPTER_STATE.lock:
+        targets = list(ADAPTER_STATE.active_by_conn.get(conn_id, ()))
+    try:
+        cur_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        cur_loop = None
+    closed = 0
+    for io_obj in targets:
+        loop = None
         if io_obj.handler is not None:
+            get_loop = getattr(io_obj.handler, "get_loop", None)
+            if callable(get_loop):
+                try:
+                    cand = get_loop()
+                    if isinstance(cand, asyncio.AbstractEventLoop) and cand.is_running():
+                        loop = cand
+                except Exception:
+                    loop = None
+        if io_obj.writer is not None:
+            closed += 1
+        if loop is not None and loop is not cur_loop:
             try:
-                io_obj.handler.cancel()
+                loop.call_soon_threadsafe(_close_io_obj, io_obj)
+                continue
             except Exception:
                 pass
+        _close_io_obj(io_obj)
     return closed
 
 

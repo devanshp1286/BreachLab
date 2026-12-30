@@ -7,8 +7,12 @@ import os
 import stat
 import uuid
 from pathlib import Path
+from typing import Iterable
+
+from sqlalchemy import Connection, Engine, text
 
 from app.crypto.envelope import CryptoError, decrypt_field, encrypt_field
+from app.db.rls import set_rls_context
 from app.schemas.errors import AppError
 
 MAX_HISTORY_BLOB_BYTES = 10 * 1024 * 1024  # 10 MB per request or response payload (SPEC.md §10.7)
@@ -480,7 +484,7 @@ def write_encrypted_ws_blob(
 
 
 def delete_history_blob_if_exists(blob_path: Path | None) -> None:
-    """Cleanup helper strictly for rollback of uncommitted writes."""
+    """Cleanup helper strictly for rollback of uncommitted writes or post-commit deletion."""
     if blob_path is None:
         return
     try:
@@ -490,3 +494,288 @@ def delete_history_blob_if_exists(blob_path: Path | None) -> None:
             _fsync_dir(blob_path.parent)
     except OSError:
         pass
+
+
+def decrypt_inline_history_blob(
+    conn: Connection,
+    *,
+    project_id: uuid.UUID,
+    history_id: uuid.UUID,
+    part: str,
+    blob_key: str,
+    sha256_hex: str,
+    dek: bytes,
+) -> bytes:
+    """Read, decrypt, and integrity-verify an inline (<= 64 KB) HTTP blob from PostgreSQL."""
+    if not blob_key.startswith("inline:"):
+        raise AppError(503, "STORAGE_UNAVAILABLE", "Malformed inline history blob reference.", retryable=True)
+    try:
+        aad_uuid = uuid.UUID(blob_key.split(":", 1)[1])
+    except ValueError as exc:
+        raise AppError(503, "STORAGE_UNAVAILABLE", "Malformed inline history blob reference.", retryable=True) from exc
+    row = conn.execute(
+        text(
+            "SELECT ciphertext FROM public.proxy_history_inline_blobs "
+            "WHERE blob_key = CAST(:bk AS pg_catalog.text) "
+            "AND project_id = CAST(:pid AS pg_catalog.uuid) "
+            "AND history_id = CAST(:hid AS pg_catalog.uuid) "
+            "AND part = CAST(:part AS pg_catalog.text)"
+        ),
+        {"bk": blob_key, "pid": str(project_id), "hid": str(history_id), "part": part},
+    ).one_or_none()
+    if row is None:
+        raise AppError(503, "STORAGE_UNAVAILABLE", "Encrypted history payload is missing.", retryable=True)
+    try:
+        plaintext = decrypt_field(
+            dek,
+            bytes(row.ciphertext),
+            aad=_history_aad(
+                project_id=project_id,
+                history_id=history_id,
+                part=part,
+                blob_key=aad_uuid,
+                sha256_hex=sha256_hex,
+            ),
+        )
+    except CryptoError as exc:
+        raise AppError(503, "STORAGE_UNAVAILABLE", "History blob integrity verification failed.", retryable=True) from exc
+    if hashlib.sha256(plaintext).hexdigest() != sha256_hex.strip().lower():
+        raise AppError(503, "STORAGE_UNAVAILABLE", "History blob hash mismatch.", retryable=True)
+    return plaintext
+
+
+def decrypt_inline_ws_blob(
+    conn: Connection,
+    *,
+    project_id: uuid.UUID,
+    history_id: uuid.UUID,
+    msg_id: uuid.UUID,
+    blob_key: str,
+    sha256_hex: str,
+    dek: bytes,
+) -> bytes:
+    """Read, decrypt, and integrity-verify an inline (<= 64 KB) WebSocket blob from PostgreSQL."""
+    if not blob_key.startswith("inline:"):
+        raise AppError(503, "STORAGE_UNAVAILABLE", "Malformed inline WebSocket blob reference.", retryable=True)
+    try:
+        aad_uuid = uuid.UUID(blob_key.split(":", 1)[1])
+    except ValueError as exc:
+        raise AppError(503, "STORAGE_UNAVAILABLE", "Malformed inline WebSocket blob reference.", retryable=True) from exc
+    row = conn.execute(
+        text(
+            "SELECT ciphertext FROM public.proxy_history_inline_blobs "
+            "WHERE blob_key = CAST(:bk AS pg_catalog.text) "
+            "AND project_id = CAST(:pid AS pg_catalog.uuid) "
+            "AND history_id = CAST(:hid AS pg_catalog.uuid) "
+            "AND part = 'ws'"
+        ),
+        {"bk": blob_key, "pid": str(project_id), "hid": str(history_id)},
+    ).one_or_none()
+    if row is None:
+        raise AppError(503, "STORAGE_UNAVAILABLE", "Encrypted WebSocket payload is missing.", retryable=True)
+    try:
+        plaintext = decrypt_field(
+            dek,
+            bytes(row.ciphertext),
+            aad=_ws_aad(
+                project_id=project_id,
+                history_id=history_id,
+                msg_id=msg_id,
+                blob_key=aad_uuid,
+                sha256_hex=sha256_hex,
+            ),
+        )
+    except CryptoError as exc:
+        raise AppError(503, "STORAGE_UNAVAILABLE", "WebSocket blob integrity verification failed.", retryable=True) from exc
+    if hashlib.sha256(plaintext).hexdigest() != sha256_hex.strip().lower():
+        raise AppError(503, "STORAGE_UNAVAILABLE", "WebSocket blob hash mismatch.", retryable=True)
+    return plaintext
+
+
+def read_encrypted_ws_blob(
+    base_dir: Path,
+    *,
+    project_id: uuid.UUID,
+    history_id: uuid.UUID,
+    msg_id: uuid.UUID,
+    blob_key: uuid.UUID | str,
+    sha256_hex: str,
+    dek: bytes,
+) -> bytes:
+    """Read, decrypt, and integrity-verify a stored encrypted WebSocket blob (single or packed)."""
+    _ensure_safe_dir(base_dir)
+    key_str = str(blob_key)
+    offset = 0
+    expected_len: int | None = None
+    if key_str.startswith("pack:"):
+        parts = key_str.split(":")
+        if len(parts) != 5:
+            raise AppError(503, "STORAGE_UNAVAILABLE", "Malformed WebSocket pack reference.", retryable=True)
+        try:
+            pack_id = uuid.UUID(parts[1])
+            offset = int(parts[2])
+            expected_len = int(parts[3])
+            aad_uuid = uuid.UUID(parts[4])
+        except ValueError as exc:
+            raise AppError(503, "STORAGE_UNAVAILABLE", "Malformed WebSocket pack reference.", retryable=True) from exc
+        if offset < 0 or expected_len < 0 or expected_len > (MAX_WS_BLOB_BYTES + 1024):
+            raise AppError(503, "STORAGE_UNAVAILABLE", "WebSocket pack slice out of bounds.", retryable=True)
+        proj_dir, blob_path = _pack_path(base_dir, project_id, pack_id)
+    else:
+        aad_uuid = uuid.UUID(key_str)
+        proj_dir, blob_path = _blob_path(base_dir, project_id, aad_uuid)
+
+    if proj_dir.exists() and stat.S_ISLNK(os.lstat(proj_dir).st_mode):
+        raise AppError(503, "STORAGE_UNAVAILABLE", "History project directory is invalid.", retryable=True)
+
+    fd = -1
+    try:
+        fd = os.open(str(blob_path), os.O_RDONLY | os.O_NOFOLLOW)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AppError(503, "STORAGE_UNAVAILABLE", "WebSocket blob is not a regular file.", retryable=True)
+        if expected_len is not None:
+            if offset + expected_len > st.st_size:
+                raise AppError(503, "STORAGE_UNAVAILABLE", "WebSocket pack slice exceeds file size.", retryable=True)
+            os.lseek(fd, offset, os.SEEK_SET)
+            rem = expected_len
+            chunks: list[bytes] = []
+            while rem > 0:
+                chunk = os.read(fd, min(65536, rem))
+                if not chunk:
+                    raise AppError(503, "STORAGE_UNAVAILABLE", "Unexpected EOF in WebSocket pack.", retryable=True)
+                chunks.append(chunk)
+                rem -= len(chunk)
+        else:
+            chunks = []
+            total = 0
+            max_ct = MAX_WS_BLOB_BYTES + 1024
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_ct:
+                    raise AppError(503, "STORAGE_UNAVAILABLE", "WebSocket blob exceeds maximum expected size.", retryable=True)
+                chunks.append(chunk)
+    except AppError:
+        raise
+    except OSError as exc:
+        raise AppError(503, "STORAGE_UNAVAILABLE", "Encrypted WebSocket blob could not be read.", retryable=True) from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    try:
+        plaintext = decrypt_field(
+            dek,
+            b"".join(chunks),
+            aad=_ws_aad(
+                project_id=project_id,
+                history_id=history_id,
+                msg_id=msg_id,
+                blob_key=aad_uuid,
+                sha256_hex=sha256_hex,
+            ),
+        )
+    except CryptoError as exc:
+        raise AppError(503, "STORAGE_UNAVAILABLE", "WebSocket blob integrity verification failed.", retryable=True) from exc
+    if hashlib.sha256(plaintext).hexdigest() != sha256_hex.strip().lower():
+        raise AppError(503, "STORAGE_UNAVAILABLE", "WebSocket blob hash mismatch.", retryable=True)
+    return plaintext
+
+
+def extract_pack_id(blob_key: str | None) -> uuid.UUID | None:
+    if not blob_key or not blob_key.startswith("pack:"):
+        return None
+    parts = blob_key.split(":")
+    if len(parts) != 5:
+        return None
+    try:
+        return uuid.UUID(parts[1])
+    except ValueError:
+        return None
+
+
+def cleanup_deleted_history_files(
+    engine: Engine,
+    base_dir: Path,
+    *,
+    project_id: uuid.UUID,
+    blob_keys: Iterable[str | None],
+) -> int:
+    """Best-effort post-commit unlink of deleted single blobs and unreferenced pack files."""
+    single_uuids: set[uuid.UUID] = set()
+    pack_ids: set[uuid.UUID] = set()
+    for raw in blob_keys:
+        if not raw or raw.startswith("inline:"):
+            continue
+        if raw.startswith("pack:"):
+            pid = extract_pack_id(raw)
+            if pid is not None:
+                pack_ids.add(pid)
+        else:
+            try:
+                single_uuids.add(uuid.UUID(raw))
+            except ValueError:
+                continue
+
+    if not single_uuids and not pack_ids:
+        return 0
+
+    removed = 0
+    touched_dirs: set[Path] = set()
+    for blob_uuid in single_uuids:
+        try:
+            _proj_dir, blob_path = _blob_path(base_dir, project_id, blob_uuid)
+            st = os.lstat(blob_path)
+            if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                blob_path.unlink()
+                touched_dirs.add(blob_path.parent)
+                removed += 1
+        except OSError:
+            continue
+
+    if pack_ids:
+        unreferenced: list[uuid.UUID] = []
+        with engine.begin() as conn:
+            set_rls_context(conn, platform_role="admin")
+            for pack_id in pack_ids:
+                prefix = f"pack:{pack_id}:%"
+                still_http = conn.execute(
+                    text(
+                        "SELECT 1 FROM public.proxy_history "
+                        "WHERE project_id = CAST(:pid AS pg_catalog.uuid) "
+                        "AND (request_blob_key LIKE CAST(:pfx AS pg_catalog.text) "
+                        "     OR response_blob_key LIKE CAST(:pfx AS pg_catalog.text)) "
+                        "LIMIT 1"
+                    ),
+                    {"pid": str(project_id), "pfx": prefix},
+                ).first()
+                if still_http is not None:
+                    continue
+                still_ws = conn.execute(
+                    text(
+                        "SELECT 1 FROM public.proxy_ws_messages "
+                        "WHERE project_id = CAST(:pid AS pg_catalog.uuid) "
+                        "AND blob_key LIKE CAST(:pfx AS pg_catalog.text) "
+                        "LIMIT 1"
+                    ),
+                    {"pid": str(project_id), "pfx": prefix},
+                ).first()
+                if still_ws is None:
+                    unreferenced.append(pack_id)
+        for pack_id in unreferenced:
+            try:
+                _proj_dir, pack_file = _pack_path(base_dir, project_id, pack_id)
+                st = os.lstat(pack_file)
+                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                    pack_file.unlink()
+                    touched_dirs.add(pack_file.parent)
+                    removed += 1
+            except OSError:
+                continue
+
+    for d in touched_dirs:
+        _fsync_dir(d)
+    return removed

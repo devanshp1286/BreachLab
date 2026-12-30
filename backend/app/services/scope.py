@@ -1545,16 +1545,17 @@ def update_project_passthrough(
                 },
             ),
         )
-        _publish_scope_event(
-            rclient,
-            project_id=project_id,
-            passthrough_hash=pt_hash,
-            payload={
-                "type": "passthrough_updated",
-                "project_id": str(project_id),
-                "passthrough_hash": pt_hash,
-            },
-        )
+
+    _publish_scope_event(
+        rclient,
+        project_id=project_id,
+        passthrough_hash=pt_hash,
+        payload={
+            "type": "passthrough_updated",
+            "project_id": str(project_id),
+            "passthrough_hash": pt_hash,
+        },
+    )
 
     return {
         "project_id": str(project_id),

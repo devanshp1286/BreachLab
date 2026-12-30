@@ -325,3 +325,203 @@ export interface ProxyCredentialSummary {
 export interface MintedProxyCredential extends ProxyCredentialSummary {
   secret: string;
 }
+
+export interface ProjectCaMetadata {
+  ca_id: string;
+  project_id: string;
+  status: string;
+  common_name: string;
+  algorithm: string;
+  cert_fingerprint_sha256: string;
+  not_before: string;
+  not_after: string;
+  expired: boolean;
+  expires_soon: boolean;
+  days_remaining: number;
+  created_by: string;
+  created_at: string;
+  rotated_at: string | null;
+  rotated_by: string | null;
+}
+
+export interface ProjectCaResponse {
+  project_id: string;
+  ca: ProjectCaMetadata | null;
+}
+
+export interface ProxyTlsSettings {
+  project_id: string;
+  allow_invalid_upstream_tls: boolean;
+}
+
+export type InterceptItemKind =
+  | "http_request"
+  | "http_response"
+  | "ws_client_to_server"
+  | "ws_server_to_client";
+
+export type InterceptItemStatus =
+  | "held"
+  | "forwarded"
+  | "dropped"
+  | "expired_dropped"
+  | "kill_switch_dropped";
+
+export interface InterceptSettings {
+  project_id: string;
+  intercept_http_requests: boolean;
+  intercept_http_responses: boolean;
+  intercept_ws_messages: boolean;
+  queue_soft_cap: number;
+  queue_hard_cap: number;
+  hold_timeout_seconds: number;
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export interface InterceptItemSummary {
+  item_id: string;
+  project_id: string;
+  user_id: string;
+  item_kind: InterceptItemKind;
+  status: InterceptItemStatus;
+  method: string | null;
+  target_host: string;
+  target_port: number;
+  scheme: string;
+  url_redacted: string;
+  scope_hash_at_capture: string;
+  authz_id: string | null;
+  lab_override: boolean;
+  payload_size_bytes: number;
+  redacted_preview: string | null;
+  preview_unavailable_reason: string | null;
+  was_modified: boolean;
+  created_at: string;
+  expires_at: string;
+  resolved_at: string | null;
+  resolved_by: string | null;
+}
+
+export interface InterceptPayloadEnvelope {
+  v: number;
+  kind: InterceptItemKind;
+  method?: string;
+  scheme?: string;
+  host?: string;
+  port?: number;
+  path?: string;
+  status_code?: number;
+  reason?: string;
+  opcode?: "text" | "binary" | "close";
+  headers?: Array<[string, string]>;
+  body_b64?: string;
+  payload_b64?: string;
+  raw_b64?: string;
+  truncated?: boolean;
+}
+
+export interface InterceptItemDetail extends InterceptItemSummary {
+  payload: InterceptPayloadEnvelope | null;
+}
+
+export interface HistoryItemSummary {
+  history_id: string;
+  seq_no: number;
+  project_id: string;
+  user_id: string;
+  protocol: "http/1.1" | "h2" | "ws" | "wss";
+  method: string;
+  scheme: "http" | "https" | "ws" | "wss";
+  host: string;
+  port: number;
+  path_redacted: string;
+  url_redacted: string;
+  status_code: number | null;
+  mime_type: string | null;
+  duration_ms: number;
+  request_bytes: number;
+  response_bytes: number;
+  encrypted_bytes: number;
+  tls_version: string | null;
+  request_truncated: boolean;
+  response_truncated: boolean;
+  is_binary: boolean;
+  has_ws: boolean;
+  body_parse_status: string;
+  scope_rule_id: string | null;
+  authz_id: string | null;
+  lab_override: boolean;
+  pinned: boolean;
+  organizer_linked: boolean;
+  notes_redacted: string;
+  tags: string[];
+  captured_at: string;
+  expires_at: string | null;
+  request_preview_redacted?: string | null;
+  response_preview_redacted?: string | null;
+  has_request_body?: boolean;
+  has_response_body?: boolean;
+}
+
+export interface HistoryWsMessage {
+  message_id: string;
+  seq_no: number;
+  direction: "client_to_server" | "server_to_client";
+  opcode: "text" | "binary" | "close";
+  payload_bytes: number;
+  encrypted_bytes: number;
+  body_parse_status: string;
+  preview_redacted: string | null;
+  has_payload: boolean;
+  sent_at: string;
+}
+
+export interface HistoryItemDetail extends HistoryItemSummary {
+  ws_messages: HistoryWsMessage[];
+}
+
+export interface HistorySearchResponse {
+  items: HistoryItemSummary[];
+  next_cursor: string | null;
+  has_more: boolean;
+}
+
+export interface HistoryStorageStatus {
+  project_id: string;
+  history_item_count: number;
+  history_encrypted_bytes: number;
+  ws_message_count: number;
+  ws_encrypted_bytes: number;
+  total_encrypted_bytes: number;
+  max_history_items: number;
+  max_history_bytes: number;
+  items_pct: number;
+  bytes_pct: number;
+  max_pct: number;
+  warn_80_emitted_at: string | null;
+  capacity_blocked: boolean;
+  capacity_blocked_at: string | null;
+  legal_hold: boolean;
+  retention_days: number;
+}
+
+export interface HistoryRevealResponse {
+  history_id: string;
+  ws_message_id: string | null;
+  part: "request" | "response" | "ws_message";
+  is_empty: boolean;
+  truncated: boolean;
+  byte_length: number;
+  sha256: string;
+  content_b64: string;
+  content_utf8: string | null;
+  remask_after_seconds: number;
+  remask_at: string;
+}
+
+export interface HistoryDeleteResponse {
+  deleted_history_count: number;
+  deleted_ws_count: number;
+  freed_encrypted_bytes: number;
+}
