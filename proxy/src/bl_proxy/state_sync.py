@@ -528,7 +528,7 @@ class ProxyStateCoordinator:
             password=settings.redis_proxy_password,
             socket_connect_timeout=2.0,
             socket_timeout=None,
-            health_check_interval=15,
+            health_check_interval=2,
             decode_responses=True,
         )
 

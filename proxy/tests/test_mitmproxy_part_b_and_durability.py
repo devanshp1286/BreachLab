@@ -506,6 +506,8 @@ class MitmproxyPartBAndDurabilityTests(unittest.TestCase):
                             for wh in ('ws-target.internal', 'ws-kill.internal', 'ws-scope.internal', 'ws-stop.internal', *[f'ws{{i}}.internal' for i in range(1, 6)]):
                                 rules_spec.append(('include', 'ws', wh, [18081], '/'))
                             rules_spec.append(('include', 'ws', 'ws-badext.internal', [18082], '/'))
+                        else:
+                            rules_spec.append(('include', 'ws', 'ws-target.internal', [18081], '/'))
                         scope_objs = []
                         for rt, sch, hp, ports, pp in rules_spec:
                             rid = uuid.uuid4()
@@ -1241,6 +1243,149 @@ class MitmproxyPartBAndDurabilityTests(unittest.TestCase):
         self.assertGreaterEqual(total_rows, bench_hits, metrics)
         self.assertGreaterEqual(done_rows, bench_hits, metrics)
         self.assertLessEqual(metrics["p95_ms"], 50.0, metrics)
+
+    def test_05_lost_pubsub_message_ends_access_within_5s_and_pubsub_down_fails_closed(self) -> None:
+        """Even if a revocation, scope change, or Stop-All pub/sub message is lost, access ends <= 5 s; pub/sub down fails closed."""
+        pa = self._seed["proj_a"]
+        pid = pa["project_id"]
+        c0, c1 = pa["creds"][0], pa["creds"][1]
+        cid1 = pa["cred_ids"][1]
+
+        def _open_ws_and_wait_close(host: str, cred: str) -> str:
+            return textwrap.dedent(
+                f"""
+                import base64, hashlib, os, socket, time
+                MITM = ('{MITM_IP}', 8888)
+                AUTH = 'Basic ' + base64.b64encode(b'u:{cred}').decode()
+                s = socket.create_connection(MITM, timeout=5.0)
+                s.settimeout(6.5)
+                key = base64.b64encode(os.urandom(16)).decode()
+                s.sendall((
+                    f'GET http://{host}:18081/ws-lost HTTP/1.1\\r\\n'
+                    f'Host: {host}:18081\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n'
+                    f'Sec-WebSocket-Key: {{key}}\\r\\nSec-WebSocket-Version: 13\\r\\n'
+                    f'Proxy-Authorization: {{AUTH}}\\r\\n\\r\\n'
+                ).encode())
+                buf = b''
+                while b'\\r\\n\\r\\n' not in buf:
+                    d = s.recv(4096)
+                    if not d: break
+                    buf += d
+                assert b'101' in buf.split(b'\\r\\n', 1)[0], buf
+                print('WS_OPEN', flush=True)
+                t0 = time.monotonic()
+                try:
+                    while (time.monotonic() - t0) < 6.5:
+                        d = s.recv(64)
+                        if not d: break
+                except OSError:
+                    pass
+                print(f'WS_CLOSED:{{time.monotonic() - t0:.3f}}', flush=True)
+                s.close()
+                """
+            )
+
+        def _http_status(host: str, cred: str) -> int:
+            sc = textwrap.dedent(
+                f"""
+                import base64, socket
+                AUTH = 'Basic ' + base64.b64encode(b'u:{cred}').decode()
+                s = socket.create_connection(('{MITM_IP}', 8888), timeout=5.0)
+                s.sendall(b'GET http://{host}:18080/lost-check HTTP/1.1\\r\\nHost: {host}:18080\\r\\nProxy-Authorization: ' + AUTH.encode() + b'\\r\\nConnection: close\\r\\n\\r\\n')
+                buf = b''
+                while True:
+                    d = s.recv(4096)
+                    if not d: break
+                    buf += d
+                s.close()
+                print(int(buf.split(b'\\r\\n', 1)[0].split()[1]) if buf else 0)
+                """
+            )
+            out = _run(["docker", "run", "--rm", "--network", NET, PROXY_IMG, "python", "-c", sc]).stdout.strip()
+            return int(out)
+
+        # 1. Lost Stop-All pub/sub message (Redis key flipped to '1' WITHOUT publishing kill_switch:events):
+        ws1 = subprocess.Popen(
+            ["docker", "run", "--rm", "-i", "--network", NET, PROXY_IMG, "python", "-c", _open_ws_and_wait_close("ws-stop.internal", c0)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertIn("WS_OPEN", ws1.stdout.readline())
+            _run(["docker", "exec", INTAPI_NAME, "python", "-c",
+                  f"import redis; r=redis.Redis(host='{REDIS_IP}', port=6379, username='breachlab_app', password=open('/run/secrets/redis_password').read().strip()); r.set('proj:{pid}:kill_switch', '1')"])
+            t_stop = time.monotonic()
+            out1, err1 = ws1.communicate(timeout=10.0)
+            stop_dt = time.monotonic() - t_stop
+            self.assertEqual(ws1.returncode, 0, err1)
+            self.assertIn("WS_CLOSED:", out1)
+            self.assertLessEqual(stop_dt, 5.0, f"Lost Stop-All pub/sub took {stop_dt:.2f}s")
+            self.assertEqual(_http_status("target.internal", c0), 503)
+        finally:
+            ws1.kill()
+            _run(["docker", "exec", INTAPI_NAME, "python", "-c",
+                  f"import redis; r=redis.Redis(host='{REDIS_IP}', port=6379, username='breachlab_app', password=open('/run/secrets/redis_password').read().strip()); r.set('proj:{pid}:kill_switch', '0')"])
+
+        # 2. Lost credential revocation pub/sub message (DB revoked WITHOUT publishing proxy_creds:revocations):
+        self.assertEqual(_http_status("target.internal", c1), 200)
+        ws2 = subprocess.Popen(
+            ["docker", "run", "--rm", "-i", "--network", NET, PROXY_IMG, "python", "-c", _open_ws_and_wait_close("ws-kill.internal", c1)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertIn("WS_OPEN", ws2.stdout.readline())
+            t_rev = time.monotonic()
+            _psql_super(f"UPDATE public.proxy_credentials SET revoked_at = now() WHERE id = '{cid1}';")
+            out2, err2 = ws2.communicate(timeout=10.0)
+            rev_dt = time.monotonic() - t_rev
+            self.assertEqual(ws2.returncode, 0, err2)
+            self.assertIn("WS_CLOSED:", out2)
+            self.assertLessEqual(rev_dt, 5.0, f"Lost revocation pub/sub took {rev_dt:.2f}s")
+            self.assertEqual(_http_status("target.internal", c1), 407)
+        finally:
+            ws2.kill()
+
+        # 3. Lost scope-change pub/sub message (scope rule deleted in DB WITHOUT publishing scope:events):
+        self.assertEqual(_http_status("pa-b1.internal", c0), 200)
+        ws3 = subprocess.Popen(
+            ["docker", "run", "--rm", "-i", "--network", NET, PROXY_IMG, "python", "-c", _open_ws_and_wait_close("ws-scope.internal", c0)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertIn("WS_OPEN", ws3.stdout.readline(), ws3.stderr.read() if ws3.poll() is not None else "")
+            t_sc = time.monotonic()
+            _psql_super(f"DELETE FROM public.scope_rules WHERE project_id = '{pid}' AND host_pattern IN ('pa-b1.internal', 'ws-scope.internal');")
+            out3, err3 = ws3.communicate(timeout=10.0)
+            sc_dt = time.monotonic() - t_sc
+            self.assertEqual(ws3.returncode, 0, err3)
+            self.assertIn("WS_CLOSED:", out3)
+            self.assertLessEqual(sc_dt, 5.0, f"Lost scope pub/sub took {sc_dt:.2f}s")
+            self.assertEqual(_http_status("pa-b1.internal", c0), 403)
+        finally:
+            ws3.kill()
+
+        # 4. Pub/sub subscription down (Redis stopped -> proxy fails closed 503 & closes live WS on proj_b):
+        cb0 = self._seed["proj_b"]["creds"][0]
+        ws4 = subprocess.Popen(
+            ["docker", "run", "--rm", "-i", "--network", NET, PROXY_IMG, "python", "-c", _open_ws_and_wait_close("ws-target.internal", cb0)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertIn("WS_OPEN", ws4.stdout.readline(), ws4.stderr.read() if ws4.poll() is not None else "")
+            t_down = time.monotonic()
+            _run(["docker", "stop", REDIS_NAME])
+            out4, err4 = ws4.communicate(timeout=10.0)
+            down_dt = time.monotonic() - t_down
+            self.assertEqual(ws4.returncode, 0, err4)
+            self.assertIn("WS_CLOSED:", out4)
+            self.assertLessEqual(down_dt, 5.0, f"Pub/sub down close took {down_dt:.2f}s")
+            self.assertEqual(_http_status("target.internal", cb0), 503)
+            print(
+                f"\n[Task 6B Lost-PubSub & Down] stop_all_s={stop_dt:.3f} rev_s={rev_dt:.3f} scope_s={sc_dt:.3f} pubsub_down_s={down_dt:.3f}",
+                flush=True,
+            )
+        finally:
+            ws4.kill()
+            _run(["docker", "start", REDIS_NAME], check=False)
 
 
 if __name__ == "__main__":

@@ -844,6 +844,7 @@ class BreachLabProxyAddon:
             req_trunc = True
 
         try:
+            await loop.run_in_executor(None, self._state.assert_not_stopped_live, meta.auth.project_id)
             begin_job = HistoryBeginJob(
                 history_id=meta.history_id,
                 proxy_secret=meta.proxy_secret,

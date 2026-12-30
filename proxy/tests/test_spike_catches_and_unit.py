@@ -362,6 +362,57 @@ class SpikeCatchRegressionTests(unittest.TestCase):
             cw.join(timeout=2.0)
             rw.join(timeout=2.0)
 
+    def test_pubsub_down_fails_closed_and_lost_message_ttl_under_5s(self) -> None:
+        """If Redis pub/sub is down, proxy fails closed; cache TTL stays <= 2s (< 5s SLA) if a message is lost."""
+        import base64
+        import tempfile
+        from bl_proxy.ca_store import ProjectCACache
+        from bl_proxy.config import ProxySettings
+        from bl_proxy.control_client import ControlPlaneError
+        from bl_proxy.state_sync import ProxyStateCoordinator
+        from egress_guard.errors import StateUnavailableError
+
+        with tempfile.TemporaryDirectory() as td:
+            sec = Path(td)
+            tok = base64.b64encode(os.urandom(32)).decode("ascii")
+            pw = os.urandom(32).hex()
+            for name, content in (
+                ("proxy_control_token", tok),
+                ("redis_proxy_password", pw),
+                ("internal_mtls_ca_cert", "DUMMY-CERT"),
+                ("proxy_mtls_client_cert", "DUMMY-CERT"),
+                ("proxy_mtls_client_key", "DUMMY-KEY"),
+            ):
+                p = sec / name
+                p.write_text(content, encoding="utf-8")
+                os.chmod(p, 0o400)
+            cfg = ProxySettings.load({"SECRETS_DIR": str(sec), "INTERNAL_API_URL": "https://internal-api:8001"})
+            self.assertLessEqual(cfg.auth_cache_ttl_s, 2.0)
+            self.assertLessEqual(cfg.policy_cache_ttl_s, 2.0)
+
+            class _FakeCtrl:
+                pass
+
+            coord = ProxyStateCoordinator(
+                cfg,
+                _FakeCtrl(),  # type: ignore[arg-type]
+                ProjectCACache(),
+                on_abort_project=lambda *_: 0,
+                on_abort_all=lambda *_: 0,
+            )
+            # Subscription down (_pubsub_healthy == False) MUST fail closed on every auth/policy check.
+            self.assertFalse(coord.pubsub_healthy)
+            with self.assertRaises(ControlPlaneError) as cm_a:
+                coord.authenticate("secret")
+            self.assertEqual(cm_a.exception.status_code, 503)
+            with self.assertRaises(ControlPlaneError) as cm_ac:
+                coord.try_authenticate_cached("secret")
+            self.assertEqual(cm_ac.exception.status_code, 503)
+            with self.assertRaises(StateUnavailableError):
+                coord.get_policy("secret", "p1")
+            with self.assertRaises(StateUnavailableError):
+                coord.try_get_policy_cached("p1")
+
 
 if __name__ == "__main__":
     unittest.main()
