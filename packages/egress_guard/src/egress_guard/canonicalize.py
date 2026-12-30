@@ -46,6 +46,13 @@ class CanonicalUrl:
     is_ip_literal: bool
     ip_version: int | None
     had_trailing_dot: bool
+    raw_path: str | None = None
+    traversal_check_paths: tuple[str, ...] = ()
+
+    @property
+    def wire_path(self) -> str:
+        """Return original bytes-equivalent path ONLY when encoded traversal passed scope dual-check."""
+        return self.raw_path if self.raw_path is not None else self.path
 
     @property
     def origin(self) -> tuple[str, str, int]:
@@ -304,8 +311,91 @@ def _normalize_unreserved_percent_encoding(text: str) -> str:
     return "".join(out)
 
 
-def canonicalize_path(raw_path: str) -> str:
+def _parse_path_with_encoded_traversal(raw_path: str) -> tuple[str, str | None, tuple[str, ...]]:
+    """Parse an explicitly opted-in testing path containing single-encoded dot-segments.
+
+    Rejects double encoding, encoded slashes/backslashes, semicolons, control chars,
+    mixed dot encodings (`.%2e`, `%2e.`), non-ASCII decoded bytes, and root escapes.
+    Returns (normalized_path, raw_path_if_dot_segments_present, check_paths).
+    """
+    if raw_path == "" or raw_path == "/":
+        return "/", None, ()
+    if not raw_path.startswith("/"):
+        raise InvalidUrlError("URL_AMBIGUOUS", "Path must start with '/'.")
+    _reject_invisible_or_control(raw_path, field_name="Path")
+    if any(ord(ch) > 0x7F for ch in raw_path):
+        raise InvalidUrlError("URL_AMBIGUOUS", "Non-ASCII characters in path must be percent-encoded.")
+    if "\\" in raw_path:
+        raise InvalidUrlError("PATH_TRAVERSAL_BLOCKED", "Backslash in path is forbidden.")
+    _reject_invalid_percent_escapes(raw_path, field_name="Path")
+    if _ENCODED_BACKSLASH_RE.search(raw_path):
+        raise InvalidUrlError("PATH_TRAVERSAL_BLOCKED", "Encoded backslash in path is forbidden.")
+    if _ENCODED_SLASH_RE.search(raw_path):
+        raise InvalidUrlError("PATH_TRAVERSAL_BLOCKED", "Encoded slash in path is forbidden.")
+    if ";" in raw_path or _ENCODED_SEMICOLON_RE.search(raw_path):
+        raise InvalidUrlError("PATH_TRAVERSAL_BLOCKED", "Semicolon matrix parameters in path are forbidden.")
+
+    decoded = _percent_decode_once(raw_path)
+    if any(ord(ch) > 0x7F for ch in decoded):
+        raise InvalidUrlError("URL_AMBIGUOUS", "Encoded non-ASCII bytes in traversal path are ambiguous.")
+    _reject_invisible_or_control(decoded, field_name="Decoded path", allow_space=True)
+    if "\\" in decoded or ";" in decoded:
+        raise InvalidUrlError("PATH_TRAVERSAL_BLOCKED", "Decoded backslash or semicolon in path is forbidden.")
+
+    trailing_slash = raw_path.endswith("/")
+    inner = raw_path[1:-1] if trailing_slash else raw_path[1:]
+    segments = inner.split("/") if inner else []
+
+    stack: list[str] = []
+    check_paths: list[str] = []
+    saw_dot_segment = False
+
+    for seg in segments:
+        if seg == "":
+            raise InvalidUrlError("PATH_TRAVERSAL_BLOCKED", "Empty path segment ('//') is forbidden.")
+        seg_low = seg.lower()
+        if seg_low in {".", "%2e"}:
+            if not saw_dot_segment:
+                check_paths.append("/" + "/".join(stack) if stack else "/")
+                saw_dot_segment = True
+            check_paths.append("/" + "/".join(stack) if stack else "/")
+            continue
+        if seg_low in {"..", "%2e%2e"}:
+            if not saw_dot_segment:
+                check_paths.append("/" + "/".join(stack) if stack else "/")
+                saw_dot_segment = True
+            if not stack:
+                raise InvalidUrlError("PATH_TRAVERSAL_BLOCKED", "Encoded path traversal escapes root directory.")
+            stack.pop()
+            check_paths.append("/" + "/".join(stack) if stack else "/")
+            continue
+        # Reject any other %2e (e.g., mixed `.%2e`, `%2e.`, `%2e%2e%2e`, filenames hiding encoded dots).
+        if _ENCODED_DOT_RE.search(seg):
+            raise InvalidUrlError("PATH_TRAVERSAL_BLOCKED", "Ambiguous encoded dot inside path segment is forbidden.")
+        decoded_seg = _percent_decode_once(seg)
+        if decoded_seg in {".", ".."} or decoded_seg.startswith(".;") or decoded_seg.startswith("..;"):
+            raise InvalidUrlError("PATH_TRAVERSAL_BLOCKED", "Ambiguous dot-segment is forbidden.")
+        stack.append(_normalize_unreserved_percent_encoding(seg))
+        if saw_dot_segment:
+            check_paths.append("/" + "/".join(stack))
+
+    norm_path = "/" + "/".join(stack) if stack else "/"
+    if trailing_slash and norm_path != "/":
+        norm_path += "/"
+    if not saw_dot_segment:
+        return norm_path, None, ()
+
+    if norm_path not in check_paths:
+        check_paths.append(norm_path)
+    deduped = tuple(dict.fromkeys(check_paths))
+    return norm_path, raw_path, deduped
+
+
+def canonicalize_path(raw_path: str, *, allow_encoded_traversal: bool = False) -> str:
     """Strictly validate and normalize request/rule path, denying all traversal & ambiguity."""
+    if allow_encoded_traversal:
+        norm_path, _, _ = _parse_path_with_encoded_traversal(raw_path)
+        return norm_path
     if raw_path == "" or raw_path == "/":
         return "/"
     if not raw_path.startswith("/"):
@@ -370,6 +460,7 @@ def canonicalize_url(
     raw_url: str,
     *,
     allowed_punycode_hosts: frozenset[str] = frozenset(),
+    allow_encoded_traversal: bool = False,
 ) -> CanonicalUrl:
     """Parse and strictly canonicalize an outbound URL; deny anything ambiguous or unparseable."""
     if not isinstance(raw_url, str) or not raw_url:
@@ -432,7 +523,12 @@ def canonicalize_url(
             raw_path = tail
             raw_query = ""
 
-    canon_path = canonicalize_path(raw_path)
+    raw_path_preserved: str | None = None
+    traversal_checks: tuple[str, ...] = ()
+    if allow_encoded_traversal:
+        canon_path, raw_path_preserved, traversal_checks = _parse_path_with_encoded_traversal(raw_path)
+    else:
+        canon_path = canonicalize_path(raw_path)
     canon_query = _validate_query(raw_query)
 
     return CanonicalUrl(
@@ -444,6 +540,8 @@ def canonicalize_url(
         is_ip_literal=is_ip,
         ip_version=ip_ver,
         had_trailing_dot=had_dot,
+        raw_path=raw_path_preserved,
+        traversal_check_paths=traversal_checks,
     )
 
 

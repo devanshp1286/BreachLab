@@ -18,6 +18,7 @@ from app.api.deps import (
 )
 from app.config import Settings
 from app.services.kill_switch import get_project_kill_switch, set_project_kill_switch
+from app.services.budgets import sync_project_budget_to_redis
 from app.services.proxy_credentials import (
     list_proxy_credentials,
     mint_proxy_credential,
@@ -116,8 +117,9 @@ def post_project(
     request: Request,
     session: ActiveSession = Depends(require_csrf),
     engine: Engine = Depends(get_db_engine),
+    rclient: redis.Redis = Depends(get_redis_sync),
 ) -> dict[str, object]:
-    return create_project(
+    created = create_project(
         engine,
         actor=session,
         slug=payload.slug,
@@ -127,6 +129,12 @@ def post_project(
         actor_ip=_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
+    try:
+        sync_project_budget_to_redis(engine, rclient, project_id=uuid.UUID(str(created["project_id"])))
+    except Exception:
+        # Leave unhydrated if Redis is unavailable so egress/budgets stay fail-closed.
+        pass
+    return created
 
 
 @router.get("/{project_id}")

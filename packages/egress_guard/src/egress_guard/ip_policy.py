@@ -109,11 +109,13 @@ _IPV6_TRANSITION_CIDRS: tuple[IPNetwork, ...] = (
 class PlatformAddressConfig:
     self_hosts: frozenset[str] = frozenset({"localhost", "127.0.0.1"})
     reserved_cidrs: tuple[IPNetwork, ...] = (
-        ipaddress.ip_network("172.30.10.0/24"),
-        ipaddress.ip_network("172.30.11.0/24"),
-        ipaddress.ip_network("172.30.12.0/24"),
-        ipaddress.ip_network("172.30.13.0/24"),
-        ipaddress.ip_network("172.30.14.0/24"),
+        ipaddress.ip_network("172.30.10.0/24"),  # edge_net
+        ipaddress.ip_network("172.30.11.0/24"),  # proxy_internal_net
+        ipaddress.ip_network("172.30.12.0/24"),  # app_internal_net
+        ipaddress.ip_network("172.30.13.0/24"),  # data_net
+        ipaddress.ip_network("172.30.15.0/24"),  # egress_net
+        ipaddress.ip_network("172.30.16.0/24"),  # proxy_client_net
+        ipaddress.ip_network("172.30.17.0/24"),  # proxy_control_net
     )
     reserved_ports: frozenset[int] = frozenset({443, 5432, 6379, 8000, 8080, 8443})
 

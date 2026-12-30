@@ -81,17 +81,15 @@ def _run_h2_pair(server_fn, *, url_str: str = "https://example.test/h2", method:
     t.start()
     try:
         url = canonicalize_url(url_str)
-        return (
-            _send_and_recv_http2(
-                client_sock,
-                method=method,
-                url=url,
-                headers=headers,
-                body=body,
-                max_response_bytes=max_response_bytes,
-            ),
-            server_errors,
+        status, resp_hdrs, resp_body, _, _ = _send_and_recv_http2(
+            client_sock,
+            method=method,
+            url=url,
+            headers=headers,
+            body=body,
+            max_response_bytes=max_response_bytes,
         )
+        return (status, resp_hdrs, resp_body), server_errors
     finally:
         try:
             client_sock.close()

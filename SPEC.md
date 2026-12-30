@@ -197,7 +197,7 @@ ALL outbound network requests across BreachLab MUST pass through **one single sh
    - Run steps 1–8 on the initial HTTP `Upgrade` handshake (`3xx` redirect responses follow hop-by-hop rules).
    - Re-check kill-switch, authorization validity, `scope_hash`, and message/byte budgets on **every outbound WebSocket frame** (not only at handshake).
    - On expiry, revocation, scope change, or Stop-All, immediately transmit close frame and hard-terminate socket within `≤ 5 s`.
-   - Cap frame size (`1 MB`) and decompressed `permessage-deflate` size (`4 MB`).
+   - Cap frame size (`1 MB`). Strip `permessage-deflate` from WebSocket compression offers (no WS compression; reject if negotiated upstream anyway).
 10. **Proxy out-of-scope behavior & approved pass-through list:**
     - **Blocked by default:** Out-of-scope `CONNECT` and HTTP/WS requests are blocked fail-closed (`403 Forbidden`, `SCOPE_VIOLATION`), and BreachLab generates a downloadable per-project **PAC (Proxy Auto-Config)** file so client browsers route non-target traffic directly.
     - **Approved per-project pass-through list (optional):** `Admin` or `Project Owner` (with MFA step-up, audited as `passthrough.updated`) may maintain an explicit per-project pass-through list (canonical exact hostnames or anchored subdomain wildcards plus explicit ports; bare `*` prohibited). Traffic matching the pass-through list:
@@ -316,7 +316,7 @@ Automated daily purge worker enforces per-class retention (Admin may adjust with
 
 | Data Class | Approved Default Retention | Min / Max Bounds | Notes |
 | --- | --- | --- | --- |
-| Proxy HTTP & WebSocket history | `90 days` | `7–365 days` | Also capped at `10 GB` encrypted / `500,000` items per project. Warn at `80%`; FIFO auto-delete of oldest **unpinned, non-Organizer** items at `95%`; never auto-deletes pinned or Organizer items; stops capturing with a clear warning if nothing can be deleted at `100%`. |
+| Proxy HTTP & WebSocket history | `90 days` | `7–365 days` | Also capped at `10 GB` encrypted / `500,000` items per project. Warn at `80%`; FIFO auto-delete of oldest **unpinned, non-Organizer** items at `95%`; never auto-deletes pinned or Organizer items; at `100%`, if nothing can be deleted, **block new in-scope traffic (`503 HISTORY_CAPACITY_FULL`)** with a clear persistent warning and audit event (pass-through traffic is not stored). |
 | Repeater tab request/response history | `90 days` | `7–365 days` | Tracks project traffic retention. |
 | Organizer saved items & snapshots | `180 days` | `30–730 days` | Independent of raw history purge; retained `30 days` past project archive. |
 | Dropped / expired intercept queue metadata | `7 days` | `1–30 days` | Unsaved dropped bodies purged after `24 h`. |
@@ -513,7 +513,7 @@ Every criterion below MUST pass via automated unit, integration, and security te
 - **Functional:** Successfully proxies HTTP/1.1, HTTP/2, HTTPS (TLS MITM with project CA leaf certs), and WebSocket traffic to an approved local OWASP Juice Shop / DVWA target. Per-project CA root (`RSA 3072`, `365 d`) + leaf (`ECDSA P-256`, `90 d`) generated with private key encrypted at rest via DEK. Downloadable public cert (`.pem`/`.crt`/`.der`) + per-project PAC file accurately excludes non-scoped hosts.
 - **Performance:** Added proxy latency `p95 ≤ 50 ms` (non-intercepted, excluding target & initial DNS lookup) at `50 RPS` local benchmark.
 - **Permissions:** `Admin`, `Project Owner`, `Tester` proxy & download public CA; `Project Owner`/`Admin` (step-up) rotate CA and manage pass-through list; `Viewer`/`Auditor` = `403`; CA private key never downloadable by any role.
-- **Limits:** Request outbound cap `10 MB` (max `25 MB`), captured response body stored up to `10 MB` (larger truncated with `truncated: true` marker; streamed hard cap `20 MB`), WS frame `1 MB` (decompressed `4 MB`), WS idle timeout `15 min`, CA expiry warning at `30 days`.
+- **Limits:** Request outbound cap `10 MB` (max `25 MB`), captured response body stored up to `10 MB` (larger truncated with `truncated: true` marker; streamed hard cap `20 MB`), WS frame `1 MB` (no compression; `permessage-deflate` offer stripped and rejected if negotiated), WS idle timeout `15 min`, CA expiry warning at `30 days`.
 - **Errors:** Missing/invalid proxy credentials return `407 Proxy Authentication Required`; unlisted out-of-scope returns `403 SCOPE_VIOLATION` (zero upstream dial); approved pass-through hosts tunnel blindly without storage or testing while still enforcing `egress_guard` address blocks; upstream TLS errors return `502` (cert verification failure reported explicitly unless Admin/Project Owner enables explicit "Allow invalid upstream TLS for target" lab flag, never silently disabled); oversized request returns `413`.
 
 #### 10.8 Intercept, Forward & Drop
@@ -532,8 +532,8 @@ Every criterion below MUST pass via automated unit, integration, and security te
 - **Functional:** Captures all in-scope HTTP and WS exchanges (timestamp, method, URL, status, duration, sizes, MIME, TLS, `project_id`, `user_id`, redacted preview, binary indicator, `scope_rule_id`, `LAB_OVERRIDE` flag). Supports structured filters (method, host, status range, MIME, time range, has-WS, notes/tags) and full-text search over **redacted** content only.
 - **Performance:** `p95 ≤ 500 ms` search & filter latency across `100,000` history records per project (default page `50`, max `200`).
 - **Permissions:** `Admin`, `Project Owner`, `Tester` view redacted + audited single-item reveal (auto-re-mask `60 s`); `Viewer` redacted only (no reveal/export); `Auditor` = `403`.
-- **Limits:** Default retention `90 days`, cap `500,000` records / `10 GB` encrypted per project. Warn at `80%` (UI banner + WS alert `history.capacity_warning`). At `95%`, FIFO auto-delete oldest **unpinned and non-Organizer-linked** records only. Auto-delete **never** removes pinned or Organizer items. At `100%`, if no eligible records remain to delete, **stop capturing new history** with a clear persistent warning banner and audit event (`history.capture_stopped_capacity`).
-- **Errors:** Invalid search syntax returns `400`; searching for a redacted secret returns zero matches (verified by security test); missing/cross-project ID returns `404`. Capacity test verifies pinned and Organizer items survive `95%`/`100%` pressure and new capture halts cleanly with warning when all stored items are protected.
+- **Limits:** Default retention `90 days`, cap `500,000` records / `10 GB` encrypted per project. Warn at `80%` (UI banner + WS alert `history.capacity_warning`). At `95%`, FIFO auto-delete oldest **unpinned and non-Organizer-linked** records only. Auto-delete **never** removes pinned or Organizer items. At `100%`, if no eligible records remain to delete, **block new in-scope traffic (`503 HISTORY_CAPACITY_FULL`)** with a clear persistent warning banner and audit event (`history.capture_stopped_capacity`). Pass-through traffic is not stored and continues under pass-through rules.
+- **Errors:** Invalid search syntax returns `400`; searching for a redacted secret returns zero matches (verified by security test); missing/cross-project ID returns `404`. Capacity test verifies pinned and Organizer items survive `95%`/`100%` pressure and new in-scope traffic is blocked (`503 HISTORY_CAPACITY_FULL`) with warning and audit event when all stored items are protected.
 
 #### 10.11 Request Budgets, Concurrency Limits & Stop-All Button
 - **Functional:** Budgets and concurrency limits in [Section 8](#8-request-budgets-concurrency-limits--stop-all-button) enforced atomically under parallel load test (no race-condition overshoot beyond `±0` on counter-checked sends). Always-visible Stop-All button present on every authenticated page and shortcut-accessible.
@@ -614,10 +614,10 @@ All MVP defaults below (Tables A–E, excluding the provisional Phase 8 row) are
 | --- | --- | --- | :---: |
 | CA certificate design | **Per-project** root `RSA 3072` (`365 d`), leaf `ECDSA P-256` (`90 d`), warn `30 d` | Single shared root CA | Approved |
 | Outbound request / stored response cap | `10 MB` (max `25 MB`) / `10 MB` stored (`20 MB` streamed) | `5–50 MB` | Approved |
-| WebSocket frame / decompressed / idle | `1 MB` / `4 MB` / `15 min` | Adjustable | Approved |
+| WebSocket frame / compression / idle | `1 MB` / none (strip `permessage-deflate` offer) / `15 min` | Adjustable | Approved |
 | Intercept queue / timeout behavior | `100` items (cap `500`) / `120 s` → **DROP (fail-closed)** | `60–300 s` | Approved |
 | Match-and-replace limits | `50` rules, `512` char pattern, `4 KB` replace, `50 ms` timeout, `2 MB` body | Linear-time RE2 | Approved |
-| History cap per project | `500,000` items / `10 GB` encrypted (warn `80%`, FIFO unpinned/non-Organizer at `95%`) | Never auto-deletes pinned or Organizer items; stops capturing with warning at `100%` | Approved |
+| History cap per project | `500,000` items / `10 GB` encrypted (warn `80%`, FIFO unpinned/non-Organizer at `95%`) | Never auto-deletes pinned or Organizer items; blocks new in-scope traffic (`503 HISTORY_CAPACITY_FULL`) with warning at `100%` | Approved |
 | Proxy latency / search SLA | `p95 ≤ 50 ms` @ `50 RPS` / `p95 ≤ 500 ms` @ `100k` rows | Benchmark baseline | Approved |
 | Repeater tabs / history / render cap | `50` tabs / `100` history / `2 MB` rendered | Adjustable | Approved |
 | Decoder / Comparer / Inspector caps | `1 MB` (`5 MB` decomp, `10` steps) / `1 MB` (`2 s`) / `2 MB` (depth `32`, `500` items) | Adjustable | Approved |

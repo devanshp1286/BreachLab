@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    ARRAY,
     Boolean,
     CHAR,
     CheckConstraint,
@@ -28,6 +29,7 @@ class Project(Base):
         CheckConstraint("status IN ('active', 'archived', 'soft_deleted')", name="ck_projects_status"),
         CheckConstraint("target_scope_version >= 0", name="ck_projects_scope_version"),
         CheckConstraint("max_authz_days BETWEEN 1 AND 365", name="ck_projects_max_authz_days"),
+        CheckConstraint("cardinality(custom_redacted_headers) <= 50", name="ck_projects_custom_redacted_headers_cap"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -40,6 +42,8 @@ class Project(Base):
     target_scope_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     scope_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
     unredacted_export_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    allow_invalid_upstream_tls: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    custom_redacted_headers: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False, default=list)
     max_authz_days: Mapped[int] = mapped_column(Integer, nullable=False, default=90)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

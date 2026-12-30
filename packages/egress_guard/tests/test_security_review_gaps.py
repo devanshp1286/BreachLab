@@ -63,7 +63,7 @@ def _make_state(
     rules: tuple[ScopeRule, ...],
     *,
     lab_targets: tuple[LabTargetEntry, ...] = (),
-    passthrough_hosts: tuple[str, ...] = (),
+    passthrough_rules: tuple[PassthroughRule, ...] = (),
     budget_log: list[tuple[str, int]] | None = None,
 ):
     scope_hash = compute_scope_hash(rules, lab_targets)
@@ -93,7 +93,7 @@ def _make_state(
                         allowed_modes=frozenset({"proxy", "repeater_manual"}),
                     ),
                 ),
-                passthrough_hosts=passthrough_hosts,
+                passthrough_rules=passthrough_rules,
             )
 
         def reserve_budget(self, project_id: str, user_id: str, host: str, port: int, byte_count: int) -> BudgetReservation:
@@ -781,7 +781,7 @@ class EgressGuardSecurityReviewGapTests(unittest.TestCase):
 
         rules = (ScopeRule("r1", "include", "both.example", ports=(80,)),)
         client = EgressGuardClient(
-            state_guard=FailClosedStateGuard(_make_state(rules, passthrough_hosts=("both.example",))),
+            state_guard=FailClosedStateGuard(_make_state(rules, passthrough_rules=(PassthroughRule("pt-1", "both.example", (80,)),))),
             dns_resolver=ValidatedDnsResolver(_make_dns({"both.example": (("93.184.216.34",), ())})),
         )
         eg_client._dial_pinned_socket = _fake_dial

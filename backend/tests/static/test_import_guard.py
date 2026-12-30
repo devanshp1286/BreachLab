@@ -87,6 +87,19 @@ class StaticImportGuardTests(unittest.TestCase):
                 src_dir = pkg / "src"
                 if src_dir.exists():
                     targets.extend(sorted(src_dir.rglob("*.py")))
+        proxy_dir = ROOT / "proxy"
+        # Allowlist strictly the two audited transport modules under proxy/:
+        # - egress_adapter.py (ticketed pinned-IP dial + TLS hooks + DNS backend)
+        # - control_client.py (mTLS client locked strictly to internal_api:8001)
+        proxy_allowlist = {
+            "proxy/src/bl_proxy/egress_adapter.py",
+            "proxy/src/bl_proxy/control_client.py",
+        }
+        if proxy_dir.exists():
+            for p in sorted(proxy_dir.rglob("*.py")):
+                rel = str(p.relative_to(ROOT))
+                if rel not in proxy_allowlist:
+                    targets.append(p)
 
         self.assertGreater(len(targets), 10, "Expected to scan backend application files.")
         all_violations: list[str] = []

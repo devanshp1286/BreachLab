@@ -3,10 +3,19 @@
 # reachable from postgres, redis, backend, worker, frontend, or reverse_proxy.
 
 services:
+  mitmproxy:
+    networks:
+      - proxy_client_net
+      - proxy_control_net
+      - egress_net
+      - lab_targets_net
+
   lab_juice_shop:
     image: bkimminich/juice-shop:v17.1.1
     restart: "no"
-    read_only: true
+    # Upstream v17.1.1 runs as distroless nonroot (uid 65532) and writes
+    # data/chatbot/, ftp/legal.md, and SQLite under /juice-shop/data on startup,
+    # so read_only: true fails with EROFS. Keep strict isolation otherwise.
     cap_drop:
       - ALL
     security_opt:
@@ -15,15 +24,24 @@ services:
     cpus: "1.0"
     mem_limit: 512m
     tmpfs:
-      - /tmp:size=32m,noexec,nosuid,nodev
+      - /tmp:size=64m,noexec,nosuid,nodev
     networks:
       - lab_targets_net
 
   lab_dvwa:
-    image: vulnerables/web-dvwa:1.10
+    # Tag 1.10 is no longer published on Docker Hub; latest is the available upstream tag.
+    image: vulnerables/web-dvwa:latest
     restart: "no"
+    # Upstream entrypoint runs chown/service mysql/service apache2 as root.
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+      - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
     pids_limit: 256

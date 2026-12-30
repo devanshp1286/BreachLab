@@ -22,17 +22,10 @@ from egress_guard.dns_resolver import ValidatedDnsResolver
 from egress_guard.errors import EgressGuardError, InvalidUrlError, ScopeViolationError
 from egress_guard.ip_policy import PlatformAddressConfig, evaluate_hostname_blocklist
 from egress_guard.public_suffix import is_public_suffix
-from egress_guard.state_provider import FailClosedStateGuard
+from egress_guard.state_provider import FailClosedStateGuard, PassthroughRule
 
 MAX_PASSTHROUGH_PORTS = 16
 MAX_WATCH_INTERVAL_S = 1.0
-
-
-@dataclass(frozen=True, slots=True)
-class PassthroughRule:
-    rule_id: str
-    host_pattern: str
-    ports: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)

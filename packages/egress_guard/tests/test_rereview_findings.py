@@ -25,6 +25,7 @@ from egress_guard import (
     FailClosedStateGuard,
     HeaderIntegrityError,
     InvalidUrlError,
+    PassthroughRule,
     ProjectPolicySnapshot,
     ScopeRule,
     ScopeViolationError,
@@ -45,7 +46,7 @@ NOW = datetime.now(timezone.utc)
 def _make_state(
     rules: tuple[ScopeRule, ...],
     *,
-    passthrough_ref: list[tuple[str, ...]] | None = None,
+    passthrough_ref: list[tuple[PassthroughRule, ...]] | None = None,
 ):
     scope_hash = compute_scope_hash(rules)
 
@@ -74,7 +75,7 @@ def _make_state(
                         allowed_modes=frozenset({"proxy", "repeater_manual"}),
                     ),
                 ),
-                passthrough_hosts=passthrough_ref[0] if passthrough_ref is not None else (),
+                passthrough_rules=passthrough_ref[0] if passthrough_ref is not None else (),
             )
 
         def reserve_budget(self, project_id: str, user_id: str, host: str, port: int, byte_count: int) -> BudgetReservation:
@@ -206,7 +207,7 @@ class EgressGuardReReviewFindingsTests(unittest.TestCase):
 
     def test_04_live_ws_stays_open_when_host_added_to_passthrough(self) -> None:
         orig_dial = eg_client._dial_pinned_socket
-        pt_ref: list[tuple[str, ...]] = [()]
+        pt_ref: list[tuple[PassthroughRule, ...]] = [()]
 
         def _fake_ws_dial(*args, **kwargs):
             c, s = socket.socketpair()
@@ -233,7 +234,7 @@ class EgressGuardReReviewFindingsTests(unittest.TestCase):
         eg_client._dial_pinned_socket = _fake_ws_dial
         try:
             ws = client.connect_websocket(project_id="p1", user_id="u1", url="ws://both.example/chat", watch_interval_s=0.1)
-            pt_ref[0] = ("both.example",)
+            pt_ref[0] = (PassthroughRule("pt-1", "both.example", (80,)),)
             time.sleep(0.3)
             try:
                 self.assertTrue(ws.closed)

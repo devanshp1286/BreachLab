@@ -250,6 +250,78 @@ class WebSocketHub:
                                 "authorization_id": event.get("authorization_id"),
                             },
                         )
+                    elif etype == "budget_updated":
+                        if isinstance(event.get("project_id"), str):
+                            await self.broadcast_room(
+                                f"project:{event['project_id']}",
+                                {
+                                    "type": "budget.updated",
+                                    "scope_key": event.get("scope_key"),
+                                    "project_id": event["project_id"],
+                                    "limits": event.get("limits"),
+                                },
+                            )
+                        else:
+                            await self.broadcast_room(
+                                "admin",
+                                {
+                                    "type": "budget.updated",
+                                    "scope_key": event.get("scope_key"),
+                                    "limits": event.get("limits"),
+                                },
+                            )
+                    elif etype == "budget_exceeded" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "budget.exceeded",
+                                "project_id": event["project_id"],
+                                "budget_scope": event.get("budget_scope"),
+                                "target_host": event.get("target_host"),
+                            },
+                        )
+                    elif etype == "ca_rotated" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "ca.rotated",
+                                "project_id": event["project_id"],
+                                "old_ca_id": event.get("old_ca_id"),
+                                "new_ca_id": event.get("new_ca_id"),
+                                "cert_fingerprint_sha256": event.get("cert_fingerprint_sha256"),
+                            },
+                        )
+                    elif etype == "tls_settings_updated" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "proxy.tls_settings_updated",
+                                "project_id": event["project_id"],
+                                "allow_invalid_upstream_tls": bool(event.get("allow_invalid_upstream_tls", False)),
+                            },
+                        )
+                    elif etype == "intercept_item_held" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "intercept.item_held",
+                                "project_id": event["project_id"],
+                                "item_id": event.get("item_id"),
+                                "item_kind": event.get("item_kind"),
+                                "expires_at": event.get("expires_at"),
+                            },
+                        )
+                    elif etype == "proxy_abort_acknowledged" and isinstance(event.get("project_id"), str):
+                        await self.broadcast_room(
+                            f"project:{event['project_id']}",
+                            {
+                                "type": "proxy.abort_acknowledged",
+                                "project_id": event["project_id"],
+                                "trigger": event.get("trigger"),
+                                "aborted_total": event.get("aborted_total"),
+                                "elapsed_ms": event.get("elapsed_ms"),
+                            },
+                        )
             except asyncio.CancelledError:
                 break
             except Exception as exc:

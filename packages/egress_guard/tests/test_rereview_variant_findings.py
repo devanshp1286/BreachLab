@@ -18,6 +18,7 @@ from egress_guard import (
     EgressGuardClient,
     EgressGuardError,
     FailClosedStateGuard,
+    PassthroughRule,
     ProjectPolicySnapshot,
     ScopeRule,
     ValidatedDnsResolver,
@@ -31,7 +32,7 @@ NOW = datetime.now(timezone.utc)
 def _make_state(
     rules: tuple[ScopeRule, ...],
     *,
-    passthrough_ref: list[tuple[str, ...]] | None = None,
+    passthrough_ref: list[tuple[PassthroughRule, ...]] | None = None,
     stopped_ref: list[bool] | None = None,
 ):
     scope_hash = compute_scope_hash(rules)
@@ -62,7 +63,7 @@ def _make_state(
                         allowed_modes=frozenset({"proxy", "repeater_manual"}),
                     ),
                 ),
-                passthrough_hosts=passthrough_ref[0] if passthrough_ref is not None else (),
+                passthrough_rules=passthrough_ref[0] if passthrough_ref is not None else (),
             )
 
         def reserve_budget(self, project_id: str, user_id: str, host: str, port: int, byte_count: int) -> BudgetReservation:
@@ -224,7 +225,7 @@ class RemainingFiveFindingsTests(unittest.TestCase):
 
     def test_v3_ws_recv_text_skips_live_policy_and_serves_frames_after_passthrough_and_stop_all(self) -> None:
         orig_dial = eg_client._dial_pinned_socket
-        pt_ref: list[tuple[str, ...]] = [()]
+        pt_ref: list[tuple[PassthroughRule, ...]] = [()]
         stop_ref: list[bool] = [False]
 
         def _ws_dial(*args, **kwargs):
@@ -258,7 +259,7 @@ class RemainingFiveFindingsTests(unittest.TestCase):
         eg_client._dial_pinned_socket = _ws_dial
         try:
             ws = client.connect_websocket(project_id="p1", user_id="u1", url="ws://both.example/chat", watch_interval_s=1.0)
-            pt_ref[0] = ("both.example",)
+            pt_ref[0] = (PassthroughRule("pt-1", "both.example", (80,)),)
             stop_ref[0] = True
             with self.assertRaises(EgressGuardError):
                 ws.recv_text(timeout=1.5)

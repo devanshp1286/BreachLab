@@ -648,6 +648,80 @@ print(json.dumps(paths))
 """
         self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
 
+    def test_ws_10_connection_limit_and_30s_ping(self) -> None:
+        body = """
+    from app.api.v1 import ws as ws_mod
+    from app.services.ws_hub import MAX_WS_CONNS_PER_USER, WS_PING_INTERVAL_SECONDS
+
+    assert MAX_WS_CONNS_PER_USER == 10
+    assert WS_PING_INTERVAL_SECONDS == 30.0
+
+    uid = fresh_user()
+    # Issue 3 sessions (max 5 concurrent sessions/user) to open 10+ WS connections (limit is per user).
+    sessions = []
+    with engine.begin() as conn:
+        for _ in range(3):
+            sessions.append(create_session(conn, rclient, user_id=uid, platform_role='standard', state='active', salt=settings.session_hash_salt))
+
+    orig_ping = ws_mod.WS_PING_INTERVAL_SECONDS
+    ws_mod.WS_PING_INTERVAL_SECONDS = 0.25
+    srv, th = start_server(create_app(settings_override=test_settings), 18085)
+    try:
+        async def run():
+            url = 'ws://127.0.0.1:18085/ws'
+            conns = []
+            try:
+                # 1. Open exactly 10 authenticated WebSockets across multiple sessions for the same user.
+                for i in range(10):
+                    s = sessions[i % len(sessions)]
+                    hdrs = {'Cookie': f'{SESSION_COOKIE_HTTPS}={s.session_token}', 'Origin': allowed_origin}
+                    ws = await websockets.connect(url, additional_headers=hdrs)
+                    await ws.send(json.dumps({'action': 'auth', 'csrf_token': s.csrf_token}))
+                    reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                    assert reply['type'] == 'auth.ok', (i, reply)
+                    conns.append(ws)
+
+                # 2. The 11th connection for the same user must be rejected with 4429 WS_CONN_LIMIT.
+                s_extra = sessions[0]
+                hdrs_extra = {'Cookie': f'{SESSION_COOKIE_HTTPS}={s_extra.session_token}', 'Origin': allowed_origin}
+                ws_11 = await websockets.connect(url, additional_headers=hdrs_extra)
+                try:
+                    await asyncio.wait_for(ws_11.recv(), timeout=2.0)
+                    raise AssertionError('11th WS connection must be rejected with 4429')
+                except websockets.ConnectionClosed as cc:
+                    assert cc.code == 4429, (cc.code, cc.reason)
+                    assert cc.reason == 'WS_CONN_LIMIT', cc.reason
+
+                # 3. Verify server-initiated ping frame fires on idle timeout (configured default=30.0s, patched=0.25s here).
+                ping1 = json.loads(await asyncio.wait_for(conns[0].recv(), timeout=1.5))
+                assert ping1 == {'type': 'ping'}, ping1
+                await conns[0].send(json.dumps({'action': 'pong'}))
+                ping2 = json.loads(await asyncio.wait_for(conns[0].recv(), timeout=1.5))
+                assert ping2 == {'type': 'ping'}, ping2
+
+                # 4. Closing 1 connection frees a slot so a new connection succeeds.
+                await conns.pop().close()
+                await asyncio.sleep(0.15)
+                ws_new = await websockets.connect(url, additional_headers=hdrs_extra)
+                await ws_new.send(json.dumps({'action': 'auth', 'csrf_token': s_extra.csrf_token}))
+                reply_new = json.loads(await asyncio.wait_for(ws_new.recv(), timeout=2.0))
+                assert reply_new['type'] == 'auth.ok', reply_new
+                conns.append(ws_new)
+            finally:
+                for ws in conns:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+            print('PASS')
+
+        asyncio.run(run())
+    finally:
+        ws_mod.WS_PING_INTERVAL_SECONDS = orig_ping
+        stop_server(srv, th)
+"""
+        self.assertIn("PASS", _run_in_backend(_backend_harness(body)).stdout)
+
     def test_forced_unhandled_error_exposes_no_stack_trace_or_internals(self) -> None:
         body = """
     from fastapi import APIRouter

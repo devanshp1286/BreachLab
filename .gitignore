@@ -49,8 +49,9 @@ redisdata/
 
 # Evidence uploads & runtime storage
 evidence/
+history/
 uploads/
-storage/
+/storage/
 
 # Python
 __pycache__/
@@ -73,6 +74,12 @@ dist-ssr/
 *.local
 .vite/
 coverage/
+frontend/test-results/
+frontend/playwright-report/
+frontend/blob-report/
+test-results/
+playwright-report/
+blob-report/
 
 # Logs, temp, OS & IDE
 *.log

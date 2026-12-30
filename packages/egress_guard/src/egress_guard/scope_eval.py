@@ -254,24 +254,11 @@ def _matches_rule(
     return False
 
 
-def evaluate_scope(
+def _evaluate_single_url_scope(
     url: CanonicalUrl,
-    rules: Sequence[ScopeRule | CompiledScopeRule],
-    *,
-    resolved_ips: Sequence[str] = (),
+    compiled: Sequence[CompiledScopeRule],
+    parsed_ips: Sequence[ipaddress.IPv4Address | ipaddress.IPv6Address],
 ) -> ScopeDecision:
-    """Evaluate canonical URL (and resolved IPs) against scope rules; excludes always win."""
-    if not rules:
-        raise ScopeViolationError("Project has no scope rules configured.")
-
-    compiled = [r if isinstance(r, CompiledScopeRule) else compile_scope_rule(r) for r in rules]
-    parsed_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
-    for raw_ip in resolved_ips:
-        try:
-            parsed_ips.append(ipaddress.ip_address(raw_ip))
-        except ValueError as exc:
-            raise ScopeViolationError("Invalid resolved IP passed to scope evaluator.") from exc
-
     # Pass 1: excludes ALWAYS override includes.
     for rule in compiled:
         if rule.effect == "exclude" and _matches_rule(rule, url, parsed_ips):
@@ -283,6 +270,49 @@ def evaluate_scope(
             return ScopeDecision(allowed=True, matched_rule_id=rule.rule_id, reason_code="ALLOWED")
 
     raise ScopeViolationError("Target does not match any project include rule.")
+
+
+def evaluate_scope(
+    url: CanonicalUrl,
+    rules: Sequence[ScopeRule | CompiledScopeRule],
+    *,
+    resolved_ips: Sequence[str] = (),
+) -> ScopeDecision:
+    """Evaluate canonical URL (and resolved IPs) against scope rules; excludes always win.
+
+    When `url` carries encoded traversal testing paths (`url.traversal_check_paths`),
+    EVERY pre-traversal prefix, intermediate resolved stack path, and final normalized
+    path MUST pass exclude and include rules unambiguously; otherwise access is denied.
+    """
+    if not rules:
+        raise ScopeViolationError("Project has no scope rules configured.")
+
+    compiled = [r if isinstance(r, CompiledScopeRule) else compile_scope_rule(r) for r in rules]
+    parsed_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for raw_ip in resolved_ips:
+        try:
+            parsed_ips.append(ipaddress.ip_address(raw_ip))
+        except ValueError as exc:
+            raise ScopeViolationError("Invalid resolved IP passed to scope evaluator.") from exc
+
+    final_decision = _evaluate_single_url_scope(url, compiled, parsed_ips)
+
+    for candidate_path in url.traversal_check_paths:
+        if candidate_path == url.path:
+            continue
+        candidate_url = CanonicalUrl(
+            scheme=url.scheme,
+            host=url.host,
+            port=url.port,
+            path=candidate_path,
+            query=url.query,
+            is_ip_literal=url.is_ip_literal,
+            ip_version=url.ip_version,
+            had_trailing_dot=url.had_trailing_dot,
+        )
+        _evaluate_single_url_scope(candidate_url, compiled, parsed_ips)
+
+    return final_decision
 
 
 def compute_scope_hash(

@@ -36,6 +36,38 @@ class BudgetReservation:
 
 
 @dataclass(frozen=True, slots=True)
+class PassthroughRule:
+    rule_id: str
+    host_pattern: str
+    ports: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConcurrencyLease:
+    lease_id: str
+    project_id: str
+    target_hp: tuple[str, int]
+    kind: str  # "http" | "ws"
+
+
+class ConcurrencyHook(Protocol):
+    """Optional cross-process (e.g., Redis) atomic concurrency lease hook."""
+
+    def acquire_slot(
+        self,
+        *,
+        project_id: str,
+        user_id: str,
+        target_hp: tuple[str, int],
+        kind: str,
+    ) -> ConcurrencyLease:
+        """Acquire a concurrency slot or raise EgressGuardError (429/503)."""
+
+    def release_slot(self, lease: ConcurrencyLease) -> None:
+        """Release a previously acquired concurrency lease (idempotent)."""
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectPolicySnapshot:
     project_id: str
     project_stopped: bool
@@ -45,7 +77,7 @@ class ProjectPolicySnapshot:
     scope_rules: tuple[ScopeRule, ...]
     lab_targets: tuple[LabTargetEntry, ...]
     authorizations: tuple[AuthorizationSnapshot, ...]
-    passthrough_hosts: tuple[str, ...] = ()
+    passthrough_rules: tuple[PassthroughRule, ...] = ()
 
 
 class StateProvider(Protocol):

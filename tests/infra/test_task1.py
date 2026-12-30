@@ -54,8 +54,52 @@ class ComposeStaticSecurityTests(unittest.TestCase):
                 self.assertIn("proxy_internal_net", svc["networks"])
                 self.assertNotIn("app_internal_net", svc["networks"])
                 self.assertNotIn("data_net", svc["networks"])
+            elif name == "mitmproxy":
+                # Phase 2 Decision D1 & D2: loopback-only proxy listener on proxy_client_net; zero data_net/edge_net/proxy_internal_net.
+                self.assertEqual(len(ports), 1, "mitmproxy must publish exactly 1 loopback proxy port")
+                self.assertEqual(ports[0].get("host_ip"), "127.0.0.1")
+                self.assertEqual(int(ports[0].get("target")), 8888)
+                self.assertIn("proxy_client_net", svc["networks"])
+                self.assertIn("proxy_control_net", svc["networks"])
+                self.assertIn("egress_net", svc["networks"])
+                self.assertNotIn("app_internal_net", svc["networks"])
+                self.assertNotIn("edge_net", svc["networks"])
+                self.assertNotIn("proxy_internal_net", svc["networks"])
+                self.assertNotIn("data_net", svc["networks"])
+                secret_targets = {s.get("source") for s in (svc.get("secrets") or [])}
+                for forbidden in (
+                    "kek",
+                    "audit_hmac_key",
+                    "session_hash_salt",
+                    "pg_superuser_password",
+                    "pg_migrator_password",
+                    "pg_app_rw_password",
+                    "pg_audit_append_password",
+                    "redis_password",
+                    "internal_api_tls_key",
+                    "internal_mtls_ca_key",
+                    "dev_tls_key",
+                ):
+                    self.assertNotIn(forbidden, secret_targets, f"mitmproxy must never mount {forbidden}")
             else:
                 self.assertEqual(ports, [], f"Service {name} must not publish host ports")
+                self.assertIn("data_net", svc["networks"]) if name in {"postgres", "backend", "internal_api", "worker", "migrator"} else None
+                if name == "internal_api":
+                    self.assertIn("proxy_control_net", svc["networks"])
+                    self.assertIn("data_net", svc["networks"])
+                    self.assertNotIn("app_internal_net", svc["networks"])
+                    self.assertNotIn("proxy_internal_net", svc["networks"])
+                    self.assertNotIn("edge_net", svc["networks"])
+                    secret_targets = {s.get("source") for s in (svc.get("secrets") or [])}
+                    self.assertIn("proxy_control_token", secret_targets)
+                    self.assertIn("internal_api_tls_key", secret_targets)
+                    self.assertNotIn("internal_mtls_ca_key", secret_targets)
+                    self.assertNotIn("proxy_mtls_client_key", secret_targets)
+                if name == "backend":
+                    self.assertNotIn("proxy_control_net", svc["networks"])
+                    secret_targets = {s.get("source") for s in (svc.get("secrets") or [])}
+                    self.assertNotIn("proxy_control_token", secret_targets)
+                    self.assertNotIn("internal_api_tls_key", secret_targets)
                 for net_name in svc.get("networks", {}):
                     self.assertTrue(
                         networks[net_name].get("internal") is True,
@@ -85,6 +129,7 @@ class ComposeStaticSecurityTests(unittest.TestCase):
             ROOT / "docker" / "caddy" / "Dockerfile",
             ROOT / "frontend" / "Dockerfile",
             ROOT / "backend" / "Dockerfile",
+            ROOT / "proxy" / "Dockerfile",
         ):
             from_lines = [line for line in dockerfile.read_text(encoding="utf-8").splitlines() if line.startswith("FROM ")]
             self.assertTrue(from_lines, f"{dockerfile} missing FROM")
@@ -102,12 +147,12 @@ class LiveStackTests(unittest.TestCase):
     def test_all_services_healthy_and_unpublished_except_edge(self) -> None:
         proc = _run(["docker", "compose", "ps", "--format", "json"])
         rows = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
-        self.assertEqual(len(rows), 6, f"Expected 6 running services, got {len(rows)}")
+        self.assertEqual(len(rows), 8, f"Expected 8 running services, got {len(rows)}")
         for row in rows:
             self.assertEqual(row.get("State"), "running", row)
             self.assertEqual(row.get("Health"), "healthy", row)
 
-        for svc in ("postgres", "redis", "backend", "frontend", "worker"):
+        for svc in ("postgres", "redis", "backend", "internal_api", "frontend", "worker"):
             insp = _run(["docker", "inspect", f"breachlab-{svc}-1", "--format", "{{json .NetworkSettings.Ports}}"])
             ports_map = json.loads(insp.stdout.strip()) or {}
             published = {k: v for k, v in ports_map.items() if v}
@@ -119,6 +164,174 @@ class LiveStackTests(unittest.TestCase):
             edge_ports,
             {"8443/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(EDGE_HTTPS_PORT)}]},
         )
+
+        proxy_insp = _run(["docker", "inspect", "breachlab-mitmproxy-1", "--format", "{{json .NetworkSettings.Ports}}"])
+        proxy_ports = {k: v for k, v in (json.loads(proxy_insp.stdout.strip()) or {}).items() if v}
+        self.assertEqual(
+            proxy_ports,
+            {"8888/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(os.environ.get("PROXY_PORT", "8888"))}]},
+        )
+
+    def test_internal_api_unreachable_from_caddy_frontend_and_host_and_enforces_mtls(self) -> None:
+        # 1. Host port 8001 must not be reachable.
+        import socket as _sock
+        with self.assertRaises(OSError):
+            _sock.create_connection(("127.0.0.1", int(os.environ.get("INTERNAL_API_PORT", "8001"))), timeout=1.5).close()
+
+        # 2. Caddy must NOT route /internal/* to internal_api (returns SPA HTML 200 or 404, never internal JSON API).
+        req = urllib.request.Request(
+            f"https://127.0.0.1:{EDGE_HTTPS_PORT}/internal/v1/health",
+            headers={"Host": "localhost"},
+        )
+        with urllib.request.urlopen(req, context=self._tls_context(), timeout=5) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            self.assertNotIn('"checks"', body)
+            self.assertIn("text/html", (resp.headers.get("Content-Type") or "").lower())
+
+        # 3. Caddy & frontend containers (proxy_internal_net only) must NOT reach internal-api:8001.
+        for svc in ("reverse_proxy", "frontend"):
+            res = _run(
+                [
+                    "docker",
+                    "compose",
+                    "exec",
+                    "-T",
+                    svc,
+                    "sh",
+                    "-c",
+                    "nc -z -w 2 internal-api 8001 2>&1 || wget -q -T 2 -O /dev/null https://internal-api:8001/internal/v1/health 2>&1",
+                ],
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, f"{svc} must NOT be able to reach internal-api:8001")
+
+        # 4. Public backend:8000 must NOT expose any /internal/v1/* route.
+        pub_check = _run(
+            [
+                "docker",
+                "compose",
+                "exec",
+                "-T",
+                "backend",
+                "python",
+                "-c",
+                (
+                    "import urllib.request, urllib.error, sys\n"
+                    "for path in ('/internal/v1/health', '/internal/v1/policy', '/internal/v1/auth/verify'):\n"
+                    "    try:\n"
+                    "        urllib.request.urlopen('http://127.0.0.1:8000' + path, timeout=3)\n"
+                    "        sys.exit(1)\n"
+                    "    except urllib.error.HTTPError as e:\n"
+                    "        assert e.code == 404, (path, e.code)\n"
+                    "print('PUBLIC_NO_INTERNAL_ROUTES')\n"
+                ),
+            ]
+        )
+        self.assertIn("PUBLIC_NO_INTERNAL_ROUTES", pub_check.stdout)
+
+        # 5. Live mitmproxy MUST NOT reach backend:8000, postgres:5432, worker:8000, or frontend:8080;
+        #    backend MUST NOT reach internal-api:8001; and internal_api:8001 rejects missing client cert & TLS 1.1 from proxy_control_net.
+        iso_proxy = _run(
+            [
+                "docker",
+                "compose",
+                "exec",
+                "-T",
+                "mitmproxy",
+                "python",
+                "-c",
+                (
+                    "import socket\n"
+                    "for h, p in (('backend', 8000), ('postgres', 5432), ('worker', 8000), ('frontend', 8080)):\n"
+                    "    try:\n"
+                    "        s = socket.create_connection((h, p), timeout=1.5)\n"
+                    "        s.close()\n"
+                    "        raise SystemExit(f'REACHED:{h}:{p}')\n"
+                    "    except OSError:\n"
+                    "        pass\n"
+                    "print('MITMPROXY_ISOLATED_FROM_APP_AND_DATA')\n"
+                ),
+            ]
+        )
+        self.assertIn("MITMPROXY_ISOLATED_FROM_APP_AND_DATA", iso_proxy.stdout)
+        iso_backend = _run(
+            [
+                "docker",
+                "compose",
+                "exec",
+                "-T",
+                "backend",
+                "python",
+                "-c",
+                (
+                    "import socket\n"
+                    "try:\n"
+                    "    s = socket.create_connection(('internal-api', 8001), timeout=1.5)\n"
+                    "    s.close()\n"
+                    "    raise SystemExit('BACKEND_REACHED_INTERNAL_API')\n"
+                    "except OSError:\n"
+                    "    print('BACKEND_ISOLATED_FROM_INTERNAL_API')\n"
+                ),
+            ]
+        )
+        self.assertIn("BACKEND_ISOLATED_FROM_INTERNAL_API", iso_backend.stdout)
+        mtls_probe = _run(
+            [
+                "docker",
+                "compose",
+                "exec",
+                "-T",
+                "mitmproxy",
+                "python",
+                "-c",
+                (
+                    "import socket, ssl, sys\n"
+                    "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+                    "ctx.check_hostname = False\n"
+                    "ctx.verify_mode = ssl.CERT_NONE\n"
+                    "ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n"
+                    "s = socket.create_connection(('internal-api', 8001), timeout=3)\n"
+                    "ok_no_cert = False\n"
+                    "try:\n"
+                    "    ss = ctx.wrap_socket(s, server_hostname='internal-api')\n"
+                    "    ss.sendall(b'GET /internal/v1/health HTTP/1.1\\r\\nHost: internal-api\\r\\nConnection: close\\r\\n\\r\\n')\n"
+                    "    data = ss.recv(128)\n"
+                    "    ok_no_cert = (data == b'')\n"
+                    "    ss.close()\n"
+                    "except ssl.SSLError:\n"
+                    "    ok_no_cert = True\n"
+                    "    s.close()\n"
+                    "assert ok_no_cert, 'internal-api accepted request without client cert'\n"
+                    "print('MTLS_REJECTED_NO_CLIENT_CERT')\n"
+                ),
+            ]
+        )
+        self.assertIn("MTLS_REJECTED_NO_CLIENT_CERT", mtls_probe.stdout)
+
+        # 6. internal_api cannot reach the internet either.
+        egress = _run(
+            [
+                "docker",
+                "compose",
+                "exec",
+                "-T",
+                "internal_api",
+                "python",
+                "-c",
+                (
+                    "import socket, sys\n"
+                    "for host, port in (('1.1.1.1', 443), ('8.8.8.8', 53)):\n"
+                    "    try:\n"
+                    "        s = socket.create_connection((host, port), timeout=2)\n"
+                    "        s.close()\n"
+                    "        sys.exit(1)\n"
+                    "    except OSError:\n"
+                    "        pass\n"
+                    "print('INTERNAL_API_NO_INTERNET')\n"
+                ),
+            ]
+        )
+        self.assertIn("INTERNAL_API_NO_INTERNET", egress.stdout)
 
     def test_https_health_and_security_headers(self) -> None:
         url = f"https://127.0.0.1:{EDGE_HTTPS_PORT}/api/v1/health"

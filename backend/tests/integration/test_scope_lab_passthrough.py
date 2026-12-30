@@ -272,7 +272,7 @@ def db_state_provider(project_id):
                     )
                     for a in s['authorizations']
                 ),
-                passthrough_hosts=s['passthrough_hosts'],
+                passthrough_rules=s['passthrough_rules'],
             )
         def reserve_budget(self, *args):
             return BudgetReservation(allowed=True)

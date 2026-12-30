@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Mapping
 
 VALID_ENVS = frozenset({"production", "staging", "development", "test"})
-VALID_ROLES = frozenset({"api", "worker", "migrator", "cli"})
+VALID_ROLES = frozenset({"api", "internal_api", "worker", "migrator", "cli"})
 _PLACEHOLDER_MARKERS = (
     "changeme",
     "change-me",
@@ -157,6 +157,11 @@ class Settings:
     audit_checkpoint_interval_seconds: float = 3600.0
     evidence_storage_dir: Path = Path("/var/lib/breachlab/evidence")
     allow_single_approver_self_approval: bool = False
+    proxy_listen_host: str = "127.0.0.1"
+    proxy_listen_port: int = 8888
+    proxy_control_tokens: tuple[str, ...] = ()
+    history_storage_dir: Path = Path("/var/lib/breachlab/history")
+    internal_api_port: int = 8001
 
     def __repr__(self) -> str:
         return f"Settings(env={self.env!r}, role={self.role!r}, secrets=<redacted>)"
@@ -228,7 +233,7 @@ class Settings:
         reserved_cidrs = _parse_cidrs(
             env_map.get(
                 "PLATFORM_RESERVED_CIDRS",
-                "172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.14.0/24",
+                "172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.15.0/24,172.30.16.0/24,172.30.17.0/24",
             )
         )
 
@@ -255,6 +260,44 @@ class Settings:
 
         allow_single_self = _parse_bool(env_map.get("ALLOW_SINGLE_APPROVER_SELF_APPROVAL", "false"))
 
+        proxy_host = env_map.get("PROXY_HOST", "127.0.0.1").strip()
+        if not proxy_host:
+            raise ConfigError("PROXY_HOST must not be empty.")
+        try:
+            ipaddress.ip_address(proxy_host)
+        except ValueError:
+            import re as _re
+
+            if not _re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\Z", proxy_host):
+                raise ConfigError("PROXY_HOST must be a valid IP address or ASCII hostname.")
+        proxy_port = _parse_port("PROXY_PORT", env_map.get("PROXY_PORT", "8888"))
+
+        raw_hist_dir = env_map.get("HISTORY_STORAGE_DIR", "/var/lib/breachlab/history").strip()
+        hist_dir = Path(raw_hist_dir)
+        if not raw_hist_dir or not hist_dir.is_absolute():
+            raise ConfigError("HISTORY_STORAGE_DIR must be an absolute path.")
+
+        internal_api_port = _parse_port("INTERNAL_API_PORT", env_map.get("INTERNAL_API_PORT", "8001"))
+
+        proxy_control_tokens: tuple[str, ...] = ()
+        if role == "internal_api":
+            primary_bytes = _load_b64_key(secrets_dir, "proxy_control_token", min_bytes=32)
+            if primary_bytes in {kek, audit_hmac_key, session_hash_salt}:
+                raise ConfigError("proxy_control_token must be distinct from kek, audit_hmac_key, and session_hash_salt.")
+            primary_raw = _validate_secret_file(secrets_dir / "proxy_control_token")
+            tokens: list[str] = [primary_raw]
+            prev_path = secrets_dir / "proxy_control_token_previous"
+            if prev_path.exists():
+                prev_bytes = _load_b64_key(secrets_dir, "proxy_control_token_previous", min_bytes=32)
+                if prev_bytes in {kek, audit_hmac_key, session_hash_salt}:
+                    raise ConfigError(
+                        "proxy_control_token_previous must be distinct from kek, audit_hmac_key, and session_hash_salt."
+                    )
+                prev_raw = _validate_secret_file(prev_path)
+                if prev_raw != primary_raw:
+                    tokens.append(prev_raw)
+            proxy_control_tokens = tuple(tokens)
+
         return cls(
             env=env,
             role=role,
@@ -278,4 +321,9 @@ class Settings:
             audit_checkpoint_interval_seconds=cp_interval,
             evidence_storage_dir=ev_dir,
             allow_single_approver_self_approval=allow_single_self,
+            proxy_listen_host=proxy_host,
+            proxy_listen_port=proxy_port,
+            proxy_control_tokens=proxy_control_tokens,
+            history_storage_dir=hist_dir,
+            internal_api_port=internal_api_port,
         )

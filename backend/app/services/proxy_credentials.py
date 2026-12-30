@@ -33,6 +33,7 @@ class VerifiedProxyCredential:
     platform_role: str
     project_role: str | None
     expires_at: datetime
+    session_token_hash: str = ""
 
 
 def _audit_or_503(conn: Connection, event: AuditEventInput) -> None:
@@ -392,4 +393,100 @@ def verify_proxy_credential(
         platform_role=plat,
         project_role=proj_role,
         expires_at=row.expires_at,
+    )
+
+
+def authenticate_proxy_credential(
+    conn: Connection,
+    rclient: redis.Redis,
+    *,
+    secret: str,
+    salt: bytes,
+    now: datetime | None = None,
+    lock_for_share: bool = False,
+) -> VerifiedProxyCredential:
+    """Derive {user_id, project_id, role} strictly from a verified proxy credential.
+
+    Never accepts caller-supplied project_id or user_id. Re-queries PostgreSQL and Redis
+    session state on every call (zero positive caching) and fails closed (503) if either
+    PostgreSQL or Redis is unavailable.
+    """
+    if not secret or not isinstance(secret, str):
+        raise AppError(401, "PROXY_CREDENTIAL_INVALID", "Invalid or revoked proxy credential.")
+    if len(secret) > 256:
+        raise AppError(401, "PROXY_CREDENTIAL_INVALID", "Invalid or revoked proxy credential.")
+    current = now or utc_now()
+    cand_hash = hash_token(secret, salt)
+    lock_clause = "FOR SHARE OF pc, u, s, p" if lock_for_share else ""
+
+    set_rls_context(conn, platform_role="admin")
+    try:
+        row = conn.execute(
+            text(
+                f"""
+                SELECT pc.id, pc.user_id, pc.project_id, pc.session_id, pc.token_hash,
+                       pc.expires_at, pc.revoked_at,
+                       u.platform_role, u.status AS user_status,
+                       s.token_hash AS session_token_hash,
+                       s.state AS session_state, s.expires_at AS session_expires_at,
+                       s.revoked_at AS session_revoked_at,
+                       p.status AS project_status,
+                       pm.role AS project_role
+                  FROM public.proxy_credentials AS pc
+                  JOIN public.users AS u ON u.id = pc.user_id
+                  JOIN public.sessions AS s ON s.id = pc.session_id
+                  JOIN public.projects AS p ON p.id = pc.project_id
+                  LEFT JOIN public.project_members AS pm
+                    ON pm.project_id = pc.project_id
+                   AND pm.user_id = pc.user_id
+                 WHERE pc.token_hash = CAST(:th AS pg_catalog.bpchar)
+                 {lock_clause}
+                """
+            ),
+            {"th": cand_hash},
+        ).one_or_none()
+    finally:
+        clear_rls_context(conn)
+
+    if row is None or not hmac.compare_digest(str(row.token_hash).strip(), cand_hash):
+        raise AppError(401, "PROXY_CREDENTIAL_INVALID", "Invalid or revoked proxy credential.")
+
+    if row.revoked_at is not None or current >= row.expires_at:
+        raise AppError(401, "PROXY_CREDENTIAL_INVALID", "Invalid or revoked proxy credential.")
+    if row.user_status != "active" or row.project_status != "active":
+        raise AppError(401, "PROXY_CREDENTIAL_INVALID", "Invalid or revoked proxy credential.")
+    if (
+        row.session_revoked_at is not None
+        or str(row.session_state) != "active"
+        or current >= row.session_expires_at
+    ):
+        raise AppError(401, "PROXY_CREDENTIAL_INVALID", "Invalid or revoked proxy credential.")
+
+    plat = str(row.platform_role)
+    proj_role = str(row.project_role) if row.project_role is not None else None
+    if plat != "admin" and proj_role not in PROXY_MINT_PROJECT_ROLES:
+        raise AppError(401, "PROXY_CREDENTIAL_INVALID", "Invalid or revoked proxy credential.")
+
+    sess_tok_hash = str(row.session_token_hash).strip()
+    try:
+        cached_sess = rclient.get(f"sess:{sess_tok_hash}")
+    except Exception as exc:
+        raise AppError(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "Session revocation store is temporarily unavailable.",
+            retryable=True,
+        ) from exc
+    if cached_sess is None:
+        raise AppError(401, "PROXY_CREDENTIAL_INVALID", "Invalid or revoked proxy credential.")
+
+    return VerifiedProxyCredential(
+        credential_id=row.id if isinstance(row.id, uuid.UUID) else uuid.UUID(str(row.id)),
+        user_id=row.user_id if isinstance(row.user_id, uuid.UUID) else uuid.UUID(str(row.user_id)),
+        project_id=row.project_id if isinstance(row.project_id, uuid.UUID) else uuid.UUID(str(row.project_id)),
+        session_id=row.session_id if isinstance(row.session_id, uuid.UUID) else uuid.UUID(str(row.session_id)),
+        platform_role=plat,
+        project_role=proj_role,
+        expires_at=row.expires_at,
+        session_token_hash=sess_tok_hash,
     )

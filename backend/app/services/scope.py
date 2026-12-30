@@ -1576,7 +1576,7 @@ def load_project_scope_snapshot(
         proj = conn.execute(
             text(
                 """
-                SELECT id, status, target_scope_version, scope_hash
+                SELECT id, status, target_scope_version, scope_hash, allow_invalid_upstream_tls
                   FROM public.projects
                  WHERE id = CAST(:pid AS pg_catalog.uuid)
                    AND status <> 'soft_deleted'
@@ -1594,7 +1594,6 @@ def load_project_scope_snapshot(
                 "scope_rules": (),
                 "lab_targets": (),
                 "passthrough_rules": (),
-                "passthrough_hosts": (),
                 "authorizations": (),
             }
         scope_rows = _load_scope_rows(conn, project_id)
@@ -1632,17 +1631,16 @@ def load_project_scope_snapshot(
         )
         for r in pt_rows
     )
-    pt_hosts = tuple(str(r.host_pattern) for r in pt_rows)
     return {
         "exists": True,
         "project_stopped": ks_map.get(_project_scope_key(project_id), False),
         "global_stopped": ks_map.get(GLOBAL_SCOPE_KEY, False),
+        "allow_invalid_upstream_tls": bool(proj.allow_invalid_upstream_tls),
         "target_scope_version": int(proj.target_scope_version),
         "scope_hash": compute_scope_hash(scope_rules, lab_targets),
         "scope_rules": scope_rules,
         "lab_targets": lab_targets,
         "passthrough_rules": pt_rules,
-        "passthrough_hosts": pt_hosts,
         "authorizations": tuple(
             {
                 "authorization_id": str(r.id),

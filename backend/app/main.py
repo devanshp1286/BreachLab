@@ -18,13 +18,16 @@ from app.api.v1.admin import router as admin_router
 from app.api.v1.audit import project_audit_router, router as audit_router
 from app.api.v1.auth import auth_router, me_router
 from app.api.v1.authorizations import router as authorizations_router
+from app.api.v1.budgets import admin_budgets_router, project_budgets_router
 from app.api.v1.projects import router as projects_router
+from app.api.v1.proxy_ca import router as proxy_ca_router
 from app.api.v1.scope import admin_lab_router, router as scope_router
 from app.api.v1.sessions import router as sessions_router
 from app.api.v1.ws import router as ws_router
 from app.config import Settings
 from app.db.session import DatabaseConfig, build_engine
 from app.schemas.errors import build_error_json, register_exception_handlers
+from app.services.budgets import hydrate_global_and_projects_to_redis
 from app.services.ws_hub import WebSocketHub
 
 logger = logging.getLogger("breachlab.api")
@@ -81,6 +84,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         app.state.redis = redis_async
         app.state.redis_pubsub = redis_pubsub
         app.state.ws_hub = ws_hub
+        try:
+            hydrate_global_and_projects_to_redis(db_engine, redis_sync)
+        except Exception as exc:
+            logger.warning("Startup budget/kill-switch Redis hydration failed (%s); staying fail-closed.", type(exc).__name__)
         try:
             yield
         finally:
@@ -162,6 +169,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
         return resp
 
+    app.include_router(admin_budgets_router)
     app.include_router(admin_lab_router)
     app.include_router(admin_router)
     app.include_router(audit_router)
@@ -169,7 +177,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(authorizations_router)
     app.include_router(me_router)
     app.include_router(project_audit_router)
+    app.include_router(project_budgets_router)
     app.include_router(projects_router)
+    app.include_router(proxy_ca_router)
     app.include_router(scope_router)
     app.include_router(sessions_router)
     app.include_router(ws_router)

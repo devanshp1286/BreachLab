@@ -100,6 +100,7 @@ def _format_project(row: Any, *, my_project_role: str | None = None, include_set
     }
     if include_settings:
         data["unredacted_export_enabled"] = bool(row.unredacted_export_enabled)
+        data["allow_invalid_upstream_tls"] = bool(getattr(row, "allow_invalid_upstream_tls", False))
     if my_project_role is not None:
         data["project_role"] = my_project_role
     return data
@@ -137,6 +138,7 @@ def _load_project_and_role(
             """
             SELECT id, slug, name, description, status, legal_hold, legal_hold_reason,
                    target_scope_version, scope_hash, unredacted_export_enabled,
+                   allow_invalid_upstream_tls,
                    max_authz_days, created_by, created_at, deleted_at, purge_after
               FROM public.projects
              WHERE id = CAST(:pid AS pg_catalog.uuid)
@@ -181,6 +183,7 @@ def _load_project_and_role(
                 """
                 SELECT id, slug, name, description, status, legal_hold, legal_hold_reason,
                        target_scope_version, scope_hash, unredacted_export_enabled,
+                       allow_invalid_upstream_tls,
                        max_authz_days, created_by, created_at, deleted_at, purge_after
                   FROM public.projects
                  WHERE id = CAST(:pid AS pg_catalog.uuid)
@@ -263,6 +266,7 @@ def list_projects(engine: Engine, *, actor: ActiveSession) -> list[dict[str, Any
                     """
                     SELECT id, slug, name, description, status, legal_hold, legal_hold_reason,
                            target_scope_version, scope_hash, unredacted_export_enabled,
+                           allow_invalid_upstream_tls,
                            max_authz_days, created_by, created_at
                       FROM public.projects
                      WHERE status <> 'soft_deleted'
@@ -278,6 +282,7 @@ def list_projects(engine: Engine, *, actor: ActiveSession) -> list[dict[str, Any
                 """
                 SELECT p.id, p.slug, p.name, p.description, p.status, p.legal_hold, p.legal_hold_reason,
                        p.target_scope_version, p.scope_hash, p.unredacted_export_enabled,
+                       p.allow_invalid_upstream_tls,
                        p.max_authz_days, p.created_by, p.created_at, pm.role AS my_role
                   FROM public.projects AS p
                   JOIN public.project_members AS pm
@@ -383,6 +388,7 @@ def create_project(
                     """
                     SELECT id, slug, name, description, status, legal_hold, legal_hold_reason,
                            target_scope_version, scope_hash, unredacted_export_enabled,
+                           allow_invalid_upstream_tls,
                            max_authz_days, created_by, created_at
                       FROM public.projects
                      WHERE id = CAST(:id AS pg_catalog.uuid)
@@ -451,6 +457,7 @@ def update_project(
                  WHERE id = CAST(:pid AS pg_catalog.uuid)
                 RETURNING id, slug, name, description, status, legal_hold, legal_hold_reason,
                           target_scope_version, scope_hash, unredacted_export_enabled,
+                          allow_invalid_upstream_tls,
                           max_authz_days, created_by, created_at
                 """
             ),
@@ -535,6 +542,7 @@ def archive_project(
                      WHERE id = CAST(:pid AS pg_catalog.uuid)
                     RETURNING id, slug, name, description, status, legal_hold, legal_hold_reason,
                               target_scope_version, scope_hash, unredacted_export_enabled,
+                              allow_invalid_upstream_tls,
                               max_authz_days, created_by, created_at
                     """
                 ),
@@ -693,6 +701,7 @@ def set_legal_hold(
                  WHERE id = CAST(:pid AS pg_catalog.uuid)
                 RETURNING id, slug, name, description, status, legal_hold, legal_hold_reason,
                           target_scope_version, scope_hash, unredacted_export_enabled,
+                          allow_invalid_upstream_tls,
                           max_authz_days, created_by, created_at
                 """
             ),

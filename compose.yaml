@@ -139,15 +139,18 @@ services:
     entrypoint: ["/bin/sh", "/usr/local/bin/redis-entrypoint.sh"]
     environment:
       REDIS_USERNAME: ${REDIS_USERNAME:-breachlab_app}
+      REDIS_PROXY_USERNAME: ${REDIS_PROXY_USERNAME:-breachlab_proxy}
     volumes:
       - ${REDISDATA_DIR:-./redisdata}:/data
       - ./docker/redis/entrypoint.sh:/usr/local/bin/redis-entrypoint.sh:ro
     secrets:
       - redis_password
+      - redis_proxy_password
     tmpfs:
       - /tmp:size=16m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
     networks:
       - app_internal_net
+      - proxy_control_net
     healthcheck:
       test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli --user \"${REDIS_USERNAME:-breachlab_app}\" -h 127.0.0.1 ping | grep -q PONG"]
       interval: 10s
@@ -184,7 +187,7 @@ services:
       REDIS_PORT: ${REDIS_PORT:-6379}
       REDIS_USERNAME: ${REDIS_USERNAME:-breachlab_app}
       PLATFORM_SELF_HOSTS: ${PLATFORM_SELF_HOSTS:-localhost,127.0.0.1}
-      PLATFORM_RESERVED_CIDRS: ${PLATFORM_RESERVED_CIDRS:-172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.14.0/24}
+      PLATFORM_RESERVED_CIDRS: ${PLATFORM_RESERVED_CIDRS:-172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.15.0/24,172.30.16.0/24,172.30.17.0/24}
       EVIDENCE_STORAGE_DIR: /var/lib/breachlab/evidence
       ALLOW_SINGLE_APPROVER_SELF_APPROVAL: ${ALLOW_SINGLE_APPROVER_SELF_APPROVAL:-false}
     volumes:
@@ -208,6 +211,143 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3); assert r.status == 200"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  internal_api:
+    image: breachlab-backend:phase1-task1
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    cpus: "1.0"
+    mem_limit: 768m
+    command:
+      - uvicorn
+      - app.internal_main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "${INTERNAL_API_PORT:-8001}"
+      - --workers
+      - "4"
+      - --no-server-header
+      - --ssl-certfile
+      - /run/secrets/internal_api_tls_cert
+      - --ssl-keyfile
+      - /run/secrets/internal_api_tls_key
+      - --ssl-ca-certs
+      - /run/secrets/internal_mtls_ca_cert
+      - --ssl-cert-reqs
+      - "2"
+      - --ssl-ciphers
+      - "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20"
+    environment:
+      BREACHLAB_ENV: ${BREACHLAB_ENV:-production}
+      BREACHLAB_ROLE: internal_api
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://localhost,https://127.0.0.1}
+      DEV_ALLOW_INSECURE_LOCALHOST: ${DEV_ALLOW_INSECURE_LOCALHOST:-false}
+      SECRETS_DIR: /run/secrets
+      POSTGRES_DB: ${POSTGRES_DB:-breachlab}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_USER: app_rw
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_USERNAME: ${REDIS_USERNAME:-breachlab_app}
+      PLATFORM_SELF_HOSTS: ${PLATFORM_SELF_HOSTS:-localhost,127.0.0.1}
+      PLATFORM_RESERVED_CIDRS: ${PLATFORM_RESERVED_CIDRS:-172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.15.0/24,172.30.16.0/24,172.30.17.0/24}
+      HISTORY_STORAGE_DIR: /var/lib/breachlab/history
+      INTERNAL_API_PORT: ${INTERNAL_API_PORT:-8001}
+    volumes:
+      - ${HISTORY_DIR:-./history}:/var/lib/breachlab/history
+    secrets:
+      - kek
+      - audit_hmac_key
+      - session_hash_salt
+      - pg_app_rw_password
+      - redis_password
+      - proxy_control_token
+      - internal_api_tls_cert
+      - internal_api_tls_key
+      - internal_mtls_ca_cert
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
+    networks:
+      proxy_control_net:
+        aliases:
+          - internal-api
+      data_net: {}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, socket, ssl, sys, psycopg, redis; from pathlib import Path; port=int(os.environ.get('INTERNAL_API_PORT','8001')); ctx=ssl.create_default_context(cafile='/run/secrets/internal_mtls_ca_cert'); ctx.minimum_version=ssl.TLSVersion.TLSv1_2; ctx.check_hostname=True; s=socket.create_connection(('127.0.0.1', port), timeout=3); tls_ok=False;\ntry:\n ss=ctx.wrap_socket(s, server_hostname='localhost'); ss.sendall(b'GET /internal/v1/health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n'); data=ss.recv(64); tls_ok=(data==b''); ss.close()\nexcept ssl.SSLError as e:\n tls_ok=any(m in str(e).upper() for m in ('CERTIFICATE', 'CERT')); s.close()\nassert tls_ok, 'mTLS probe failed'; conn=psycopg.connect(host=os.environ['POSTGRES_HOST'], port=int(os.environ['POSTGRES_PORT']), dbname=os.environ['POSTGRES_DB'], user=os.environ['POSTGRES_USER'], password=Path('/run/secrets/pg_app_rw_password').read_text().strip(), connect_timeout=2); cur=conn.cursor(); cur.execute('SELECT 1'); assert cur.fetchone()==(1,); conn.close(); r=redis.Redis(host=os.environ['REDIS_HOST'], port=int(os.environ['REDIS_PORT']), username=os.environ['REDIS_USERNAME'], password=Path('/run/secrets/redis_password').read_text().strip(), socket_timeout=2); assert r.ping() is True; r.close()"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  mitmproxy:
+    build:
+      context: .
+      dockerfile: proxy/Dockerfile
+    image: breachlab-mitmproxy:phase2-task6
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    cpus: "1.5"
+    mem_limit: 1024m
+    ports:
+      - "127.0.0.1:${PROXY_PORT:-8888}:8888"
+    environment:
+      SECRETS_DIR: /run/secrets
+      HOME: /tmp
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      ALL_PROXY: ""
+      INTERNAL_API_URL: https://internal-api:${INTERNAL_API_PORT:-8001}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_PROXY_USERNAME: ${REDIS_PROXY_USERNAME:-breachlab_proxy}
+      PLATFORM_SELF_HOSTS: ${PLATFORM_SELF_HOSTS:-localhost,127.0.0.1,internal-api,backend,postgres,redis,worker,frontend}
+      PLATFORM_RESERVED_CIDRS: ${PLATFORM_RESERVED_CIDRS:-172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.15.0/24,172.30.16.0/24,172.30.17.0/24}
+    secrets:
+      - redis_proxy_password
+      - proxy_control_token
+      - internal_mtls_ca_cert
+      - proxy_mtls_client_cert
+      - proxy_mtls_client_key
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
+    networks:
+      - proxy_client_net
+      - proxy_control_net
+      - egress_net
+    depends_on:
+      internal_api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 8888), timeout=2); s.close()"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -240,7 +380,7 @@ services:
       REDIS_PORT: ${REDIS_PORT:-6379}
       REDIS_USERNAME: ${REDIS_USERNAME:-breachlab_app}
       PLATFORM_SELF_HOSTS: ${PLATFORM_SELF_HOSTS:-localhost,127.0.0.1}
-      PLATFORM_RESERVED_CIDRS: ${PLATFORM_RESERVED_CIDRS:-172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.14.0/24}
+      PLATFORM_RESERVED_CIDRS: ${PLATFORM_RESERVED_CIDRS:-172.30.10.0/24,172.30.11.0/24,172.30.12.0/24,172.30.13.0/24,172.30.15.0/24,172.30.16.0/24,172.30.17.0/24}
     secrets:
       - kek
       - audit_hmac_key
@@ -251,6 +391,7 @@ services:
       - /tmp:size=64m,noexec,nosuid,nodev,uid=${APP_UID:-1000},gid=${APP_GID:-1000},mode=0700
     networks:
       - app_internal_net
+      - proxy_control_net
       - data_net
     depends_on:
       postgres:
@@ -314,10 +455,24 @@ secrets:
     file: ${SECRETS_DIR:-./secrets}/pg_audit_append_password
   redis_password:
     file: ${SECRETS_DIR:-./secrets}/redis_password
+  redis_proxy_password:
+    file: ${SECRETS_DIR:-./secrets}/redis_proxy_password
   dev_tls_cert:
     file: ${SECRETS_DIR:-./secrets}/dev_tls_cert.pem
   dev_tls_key:
     file: ${SECRETS_DIR:-./secrets}/dev_tls_key.pem
+  proxy_control_token:
+    file: ${SECRETS_DIR:-./secrets}/proxy_control_token
+  internal_mtls_ca_cert:
+    file: ${SECRETS_DIR:-./secrets}/internal_mtls_ca_cert.pem
+  internal_api_tls_cert:
+    file: ${SECRETS_DIR:-./secrets}/internal_api_tls_cert.pem
+  internal_api_tls_key:
+    file: ${SECRETS_DIR:-./secrets}/internal_api_tls_key.pem
+  proxy_mtls_client_cert:
+    file: ${SECRETS_DIR:-./secrets}/proxy_mtls_client_cert.pem
+  proxy_mtls_client_key:
+    file: ${SECRETS_DIR:-./secrets}/proxy_mtls_client_key.pem
 
 networks:
   edge_net:
@@ -343,3 +498,19 @@ networks:
     ipam:
       config:
         - subnet: ${DATA_SUBNET:-172.30.13.0/24}
+  egress_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${EGRESS_SUBNET:-172.30.15.0/24}
+  proxy_client_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${PROXY_CLIENT_SUBNET:-172.30.16.0/24}
+  proxy_control_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${PROXY_CONTROL_SUBNET:-172.30.17.0/24}

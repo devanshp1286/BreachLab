@@ -303,20 +303,49 @@ class Task5AuthAndMFATests(unittest.TestCase):
         assert d1['error_code'] == d2['error_code'] == 'INVALID_CREDENTIALS'
         assert d1['message'] == d2['message']
 
-        # Sample median timing difference (unknown vs known wrong password <= 100 ms).
+        # Sample median timing difference across 25 interleaved trials per side (after warmups).
+        # Reset failed_attempts after each known-user wrong password so every sample runs Argon2id
+        # verify_password rather than short-circuiting on lockout after 5 failures.
+        for _ in range(2):
+            clear_auth_rl()
+            req(18091, 'POST', '/api/v1/auth/login', payload={'email': 'warmup-missing@t5.local', 'password': 'WrongPassword-12345!'})
+            req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': 'WrongPassword-12345!'})
+            with engine.begin() as conn:
+                conn.execute(text("UPDATE public.users SET failed_attempts = 0, lockout_level = 0, locked_until = NULL WHERE id = :uid"), {'uid': str(uid)})
+
         unknown_times = []
         known_times = []
-        for _ in range(3):
+        n_samples = 25
+        for i in range(n_samples):
             clear_auth_rl()
-            t0 = time.monotonic()
-            req(18091, 'POST', '/api/v1/auth/login', payload={'email': 'missing@t5.local', 'password': 'WrongPassword-12345!'})
-            unknown_times.append((time.monotonic() - t0) * 1000.0)
-            t1 = time.monotonic()
-            req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': 'WrongPassword-12345!'})
-            known_times.append((time.monotonic() - t1) * 1000.0)
-        diff_ms = abs(statistics.median(unknown_times) - statistics.median(known_times))
-        assert diff_ms <= 100.0, f'Timing delta too large: {diff_ms:.1f} ms'
-        print(f'PASS diff_ms={diff_ms:.1f}')
+            if i % 2 == 0:
+                t0 = time.monotonic()
+                st_u, _, _, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': f'missing-{i}@t5.local', 'password': 'WrongPassword-12345!'})
+                unknown_times.append((time.monotonic() - t0) * 1000.0)
+                t1 = time.monotonic()
+                st_k, _, _, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': 'WrongPassword-12345!'})
+                known_times.append((time.monotonic() - t1) * 1000.0)
+            else:
+                t1 = time.monotonic()
+                st_k, _, _, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': email, 'password': 'WrongPassword-12345!'})
+                known_times.append((time.monotonic() - t1) * 1000.0)
+                t0 = time.monotonic()
+                st_u, _, _, _ = req(18091, 'POST', '/api/v1/auth/login', payload={'email': f'missing-{i}@t5.local', 'password': 'WrongPassword-12345!'})
+                unknown_times.append((time.monotonic() - t0) * 1000.0)
+            assert st_u == 401 and st_k == 401
+            with engine.begin() as conn:
+                fa = conn.execute(text("SELECT failed_attempts FROM public.users WHERE id = :uid"), {'uid': str(uid)}).scalar_one()
+                assert fa == 1, f'Sample {i}: expected Argon2id failure count=1, got {fa}'
+                conn.execute(text("UPDATE public.users SET failed_attempts = 0, lockout_level = 0, locked_until = NULL WHERE id = :uid"), {'uid': str(uid)})
+
+        unknown_med = statistics.median(unknown_times)
+        known_med = statistics.median(known_times)
+        diff_ms = abs(unknown_med - known_med)
+        assert diff_ms <= 100.0, (
+            f'Timing delta too large (n={n_samples}): unknown_med={unknown_med:.1f}ms '
+            f'known_med={known_med:.1f}ms diff={diff_ms:.1f}ms'
+        )
+        print(f'PASS n={n_samples} unknown_med={unknown_med:.1f}ms known_med={known_med:.1f}ms diff_ms={diff_ms:.1f}ms')
     finally:
         stop_srv(srv, th)
 """
@@ -507,6 +536,19 @@ class Task5AuthAndMFATests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             pair = sorted(pool.map(use_rc, [ha, hb]))
         assert pair == [200, 401], pair
+        with engine.begin() as conn:
+            set_rls_context(conn, platform_role='admin')
+            rc_fail_rows = conn.execute(
+                text(
+                    "SELECT outcome, reason_code, metadata::text FROM public.audit_events "
+                    "WHERE action = 'auth.recovery_code_failed' AND target_resource_id = :uid"
+                ),
+                {'uid': str(uid)},
+            ).all()
+        assert len(rc_fail_rows) == 1, rc_fail_rows
+        assert rc_fail_rows[0].outcome == 'failure'
+        assert rc_fail_rows[0].reason_code == 'INVALID_OR_REUSED_RECOVERY_CODE'
+        assert codes[0] not in (rc_fail_rows[0].metadata or '')
 
         # Consume 7 more codes (8 used total -> 2 remain -> low_recovery_codes_warning must be True).
         last_tok, last_csrf = None, None
@@ -529,6 +571,17 @@ class Task5AuthAndMFATests(unittest.TestCase):
         hl = {'Cookie': f'{SESSION_COOKIE_HTTPS}={tl}', 'X-CSRF-Token': dl['csrf_token']}
         st_old, _, _, _ = req(18091, 'POST', '/api/v1/auth/mfa/verify', headers=hl, payload={'code': codes[8], 'use_recovery_code': True})
         assert st_old == 401
+        with engine.begin() as conn:
+            set_rls_context(conn, platform_role='admin')
+            rc_fail_cnt = conn.execute(
+                text(
+                    "SELECT count(*) FROM public.audit_events "
+                    "WHERE action = 'auth.recovery_code_failed' AND reason_code = 'INVALID_OR_REUSED_RECOVERY_CODE' "
+                    "AND outcome = 'failure' AND target_resource_id = :uid"
+                ),
+                {'uid': str(uid)},
+            ).scalar_one()
+        assert rc_fail_cnt == 2, rc_fail_cnt
         print('PASS')
     finally:
         stop_srv(srv, th)
@@ -704,7 +757,21 @@ class Task5AuthAndMFATests(unittest.TestCase):
             assert st_rep == 401, attempt
         with engine.begin() as conn:
             lvl_rep, lu_rep = conn.execute(text('SELECT lockout_level, locked_until FROM public.users WHERE id = :uid'), {'uid': str(uid)}).one()
+            set_rls_context(conn, platform_role='admin')
+            rep_audit = conn.execute(
+                text(
+                    "SELECT outcome, reason_code, metadata::text FROM public.audit_events "
+                    "WHERE action = 'auth.recovery_code_failed' AND target_resource_id = :uid"
+                ),
+                {'uid': str(uid)},
+            ).all()
         assert lvl_rep == 1 and lu_rep is not None
+        # 5 wrong attempts in Part A + 5 reused-code attempts in Part B = 10 audited failures.
+        assert len(rep_audit) == 10, len(rep_audit)
+        for row in rep_audit:
+            assert row.outcome == 'failure'
+            assert row.reason_code == 'INVALID_OR_REUSED_RECOVERY_CODE'
+            assert codes[0] not in (row.metadata or '')
 
         # Part C: Parallel wrong recovery codes cannot bypass lockout.
         uid2, email2, pw2 = mk_user()

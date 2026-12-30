@@ -13,6 +13,12 @@
 !packages/egress_guard/pyproject.toml
 !packages/egress_guard/src/
 !packages/egress_guard/src/**
+!proxy/
+!proxy/pyproject.toml
+!proxy/Dockerfile
+!proxy/addon_loader.py
+!proxy/src/
+!proxy/src/**
 **/__pycache__/
 **/*.pyc
 **/*.pyo

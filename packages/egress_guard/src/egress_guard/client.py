@@ -26,7 +26,7 @@ import ssl
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from urllib.parse import urljoin
 
 import h11
@@ -68,8 +68,15 @@ from egress_guard.errors import (
     StateUnavailableError,
 )
 from egress_guard.ip_policy import PlatformAddressConfig, evaluate_ip
+from egress_guard.passthrough import _matches_passthrough
 from egress_guard.scope_eval import evaluate_scope, exact_punycode_hosts
-from egress_guard.state_provider import FailClosedStateGuard, ProjectPolicySnapshot
+from egress_guard.state_provider import (
+    ConcurrencyHook,
+    ConcurrencyLease,
+    FailClosedStateGuard,
+    PassthroughRule,
+    ProjectPolicySnapshot,
+)
 
 DEFAULT_CONNECT_TIMEOUT_S = 10.0
 DEFAULT_READ_TIMEOUT_S = 30.0
@@ -133,6 +140,23 @@ class _PooledSocket:
     scope_hash: str
     authz_id: str
     pin_expires_at: float
+    allow_invalid_tls: bool = False
+    ca_file: str = ""
+
+
+@dataclass
+class _PooledH2Connection:
+    sock: socket.socket
+    conn: H2Connection
+    project_id: str
+    origin: tuple[str, str, int]
+    pinned_ip: str
+    scope_hash: str
+    authz_id: str
+    pin_expires_at: float
+    allow_invalid_tls: bool = False
+    ca_file: str = ""
+    broken: bool = False
 
 
 def _build_ssl_context(*, ca_file: str | None, allow_invalid_tls: bool, alpn: Sequence[str] = ()) -> ssl.SSLContext:
@@ -280,7 +304,7 @@ def _send_and_recv_http1(
     if outbound_header_bytes > DEFAULT_MAX_HEADER_BYTES:
         raise HeaderIntegrityError("HEADER_MISMATCH", "Outbound headers exceed maximum allowed size.")
 
-    target = url.path + (f"?{url.query}" if url.query else "")
+    target = url.wire_path + (f"?{url.query}" if url.query else "")
     has_host = any(k.lower() == "host" for k, _ in headers)
     has_cl = any(k.lower() == "content-length" for k, _ in headers)
     has_conn = any(k.lower() == "connection" for k, _ in headers)
@@ -480,7 +504,8 @@ def _send_and_recv_http2(
     headers: Sequence[tuple[str, str]],
     body: bytes,
     max_response_bytes: int,
-) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
+    h2_conn: H2Connection | None = None,
+) -> tuple[int, tuple[tuple[str, str], ...], bytes, H2Connection, bool]:
     norm_method = validate_http_method(method)
     validate_request_headers(url, headers, body_length=len(body))
     if len(headers) > DEFAULT_MAX_HEADERS:
@@ -490,7 +515,7 @@ def _send_and_recv_http2(
         if proto != "h2":
             raise EgressGuardError("UPSTREAM_PROTOCOL_ERROR", "Upstream did not negotiate HTTP/2 (ALPN h2).", http_status=502)
 
-    target = url.path + (f"?{url.query}" if url.query else "")
+    target = url.wire_path + (f"?{url.query}" if url.query else "")
     default_port = 443 if url.scheme == "https" else 80
     authority = url.formatted_authority if url.port != default_port else (f"[{url.host}]" if url.ip_version == 6 else url.host)
 
@@ -506,25 +531,28 @@ def _send_and_recv_http2(
             continue
         h2_headers.append((kl, v))
 
-    config = H2Configuration(
-        client_side=True,
-        header_encoding="latin-1",
-        validate_outbound_headers=True,
-        normalize_outbound_headers=True,
-        validate_inbound_headers=True,
-        normalize_inbound_headers=True,
-    )
-    conn = H2Connection(config=config)
-    conn.initiate_connection()
-    conn.update_settings(
-        {
-            SettingCodes.ENABLE_PUSH: 0,
-            SettingCodes.MAX_CONCURRENT_STREAMS: 1,
-            SettingCodes.MAX_HEADER_LIST_SIZE: DEFAULT_H2_MAX_HEADER_LIST_SIZE,
-        }
-    )
-    # Apply strict inbound HPACK header list cap immediately (before server SETTINGS ACK).
-    conn.decoder.max_header_list_size = DEFAULT_H2_MAX_HEADER_LIST_SIZE
+    if h2_conn is None:
+        config = H2Configuration(
+            client_side=True,
+            header_encoding="latin-1",
+            validate_outbound_headers=True,
+            normalize_outbound_headers=True,
+            validate_inbound_headers=True,
+            normalize_inbound_headers=True,
+        )
+        conn = H2Connection(config=config)
+        conn.initiate_connection()
+        conn.update_settings(
+            {
+                SettingCodes.ENABLE_PUSH: 0,
+                SettingCodes.MAX_CONCURRENT_STREAMS: 1,
+                SettingCodes.MAX_HEADER_LIST_SIZE: DEFAULT_H2_MAX_HEADER_LIST_SIZE,
+            }
+        )
+        # Apply strict inbound HPACK header list cap immediately (before server SETTINGS ACK).
+        conn.decoder.max_header_list_size = DEFAULT_H2_MAX_HEADER_LIST_SIZE
+    else:
+        conn = h2_conn
 
     stream_id = conn.get_next_available_stream_id()
     body_offset = 0
@@ -557,6 +585,7 @@ def _send_and_recv_http2(
     status_code: int | None = None
     body_buf = bytearray()
     stream_ended = False
+    saw_goaway = False
     header_count = 0
     header_list_bytes = 0
     pre_response_bytes = 0
@@ -578,6 +607,7 @@ def _send_and_recv_http2(
         chunk = sock.recv(65536)
         if not chunk:
             if stream_ended and status_code is not None:
+                saw_goaway = True
                 break
             raise EgressGuardError(
                 "UPSTREAM_PROTOCOL_ERROR",
@@ -653,6 +683,7 @@ def _send_and_recv_http2(
                         http_status=502,
                     )
             elif isinstance(event, ConnectionTerminated):
+                saw_goaway = True
                 if not (stream_ended and status_code is not None):
                     raise EgressGuardError(
                         "UPSTREAM_PROTOCOL_ERROR",
@@ -664,7 +695,6 @@ def _send_and_recv_http2(
 
         if control_frames > DEFAULT_H2_MAX_CONTROL_FRAMES:
             _abort_h2(sock, conn, "Upstream exceeded HTTP/2 control frame limit.")
-        # Track non-body wire bytes across the entire stream (prevents post-header PING/empty-DATA floods).
         body_delta = len(body_buf) - prev_body_len
         if len(chunk) > body_delta:
             non_body_bytes += len(chunk) - body_delta
@@ -677,7 +707,8 @@ def _send_and_recv_http2(
 
     if status_code is None:
         raise EgressGuardError("UPSTREAM_PROTOCOL_ERROR", "Missing :status in HTTP/2 response.", http_status=502)
-    return status_code, tuple(resp_headers), bytes(body_buf)
+    can_reuse = (not saw_goaway) and (conn.highest_outbound_stream_id < 0x7FFFFFF0)
+    return status_code, tuple(resp_headers), bytes(body_buf), conn, can_reuse
 
 
 class _StrictWsHandshake(wsproto.handshake.H11Handshake):
@@ -794,17 +825,10 @@ def _ws_recv_frame(sock: socket.socket, *, max_bytes: int = WS_MAX_FRAME_BYTES) 
                 return int(frame.opcode), b"".join(payload_parts)
 
 
-def _host_matches_passthrough_list(host: str, passthrough_hosts: Sequence[str]) -> bool:
-    for entry in passthrough_hosts:
-        raw = entry.strip().lower().rstrip(".")
-        if not raw:
-            continue
-        if raw.startswith("*.") and len(raw) > 2:
-            if host.endswith(raw[1:]):
-                return True
-        elif host == raw:
-            return True
-    return False
+def _matches_passthrough_rules(host: str, port: int, passthrough_rules: Sequence[PassthroughRule]) -> bool:
+    if not passthrough_rules:
+        return False
+    return _matches_passthrough(host, port, passthrough_rules) is not None
 
 
 class GuardedWebSocket:
@@ -882,7 +906,7 @@ class GuardedWebSocket:
             raise AuthorizationError("AUTHZ_SCOPE_MISMATCH", "Project scope changed; WebSocket terminated.")
         if authz.authorization_id != self._initial_authz_id:
             raise AuthorizationError("AUTHZ_REVOKED", "Authorization changed or revoked; WebSocket terminated.")
-        if snap.passthrough_hosts and _host_matches_passthrough_list(self._url.host, snap.passthrough_hosts):
+        if snap.passthrough_rules and _matches_passthrough_rules(self._url.host, self._url.port, snap.passthrough_rules):
             raise ScopeViolationError("Pass-through host cannot remain open as a WebSocket.")
         evaluate_ip(
             self._pinned_ip,
@@ -1058,6 +1082,7 @@ class EgressGuardClient:
         allow_invalid_upstream_tls: bool = False,
         now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         on_before_connect: Callable[[str, CanonicalUrl], None] | None = None,
+        concurrency_hook: ConcurrencyHook | None = None,
     ) -> None:
         if max_request_bytes < 0 or max_request_bytes > HARD_MAX_REQUEST_BYTES:
             raise ValueError(f"max_request_bytes must be between 0 and {HARD_MAX_REQUEST_BYTES}.")
@@ -1072,9 +1097,11 @@ class EgressGuardClient:
         self._allow_invalid_upstream_tls = allow_invalid_upstream_tls
         self._now_fn = now_fn
         self._on_before_connect = on_before_connect
+        self._concurrency_hook = concurrency_hook
 
         self._pool_lock = threading.Lock()
         self._pool: dict[tuple[str, tuple[str, str, int], str], _PooledSocket] = {}
+        self._h2_pool: dict[tuple[str, tuple[str, str, int]], _PooledH2Connection] = {}
         self._active_http: dict[str, set[_ActiveSlot]] = {}
         self._active_ws_slots: dict[str, set[_ActiveSlot]] = {}
         self._abort_gen: dict[str, int] = {}
@@ -1093,6 +1120,7 @@ class EgressGuardClient:
         tls_sni: str | None,
         connect_host_port: tuple[str, int] | None,
         bypass_dns_cache: bool,
+        allow_encoded_traversal: bool = False,
     ) -> tuple[CanonicalUrl, ProjectPolicySnapshot, str, ResolvedTarget]:
         if byte_count > self._max_request_bytes:
             raise EgressGuardError("REQUEST_TOO_LARGE", "Outbound request body exceeds maximum allowed size.", http_status=413)
@@ -1110,7 +1138,11 @@ class EgressGuardClient:
             snap = self._state_guard.load_snapshot(project_id)
             exact_puny = exact_punycode_hosts(snap.scope_rules)
         # 2. Strict URL canonicalization.
-        url = canonicalize_url(raw_url, allowed_punycode_hosts=exact_puny)
+        url = canonicalize_url(
+            raw_url,
+            allowed_punycode_hosts=exact_puny,
+            allow_encoded_traversal=allow_encoded_traversal,
+        )
         # 3. Header / :authority / TLS SNI / CONNECT integrity.
         validate_request_headers(
             url,
@@ -1124,8 +1156,8 @@ class EgressGuardClient:
         if snap is None:
             snap = self._state_guard.load_snapshot(project_id)
         authz = self._state_guard.assert_authorized(snap, mode=mode, now_utc=self._now_fn())
-        # Pass-through hosts are never testable via Repeater/EgressGuardClient (SPEC §5.2 #10).
-        if snap.passthrough_hosts and _host_matches_passthrough_list(url.host, snap.passthrough_hosts):
+        # Pass-through host+port targets are never testable via Repeater/EgressGuardClient (SPEC §5.2 #10).
+        if snap.passthrough_rules and _matches_passthrough_rules(url.host, url.port, snap.passthrough_rules):
             raise ScopeViolationError("Pass-through host cannot be tested or replayed by client.")
         # 5. Hostname/path/port/scheme scope check BEFORE DNS resolution.
         evaluate_scope(url, snap.scope_rules)
@@ -1164,11 +1196,91 @@ class EgressGuardClient:
             entry.pinned_ip != pinned_ip
             or entry.scope_hash != scope_hash
             or entry.authz_id != authz_id
+            or entry.allow_invalid_tls != bool(self._allow_invalid_upstream_tls)
+            or entry.ca_file != (self._ca_file or "")
             or now_mono >= entry.pin_expires_at
         ):
             _force_close_socket(entry.sock)
             return None
         return entry.sock
+
+    def _checkout_h2_pooled_locked(
+        self,
+        *,
+        project_id: str,
+        origin: tuple[str, str, int],
+        pinned_ip: str,
+        scope_hash: str,
+        authz_id: str,
+        now_mono: float,
+    ) -> _PooledH2Connection | None:
+        key = (project_id, origin)
+        entry = self._h2_pool.pop(key, None)
+        if entry is None:
+            return None
+        if (
+            entry.broken
+            or entry.pinned_ip != pinned_ip
+            or entry.scope_hash != scope_hash
+            or entry.authz_id != authz_id
+            or entry.allow_invalid_tls != bool(self._allow_invalid_upstream_tls)
+            or entry.ca_file != (self._ca_file or "")
+            or now_mono >= entry.pin_expires_at
+        ):
+            _force_close_socket(entry.sock)
+            return None
+        return entry
+
+    def _return_h2_pooled(self, entry: _PooledH2Connection, *, start_gen: int) -> None:
+        key = (entry.project_id, entry.origin)
+        with self._pool_lock:
+            if entry.broken or self._abort_gen.get(entry.project_id, 0) != start_gen:
+                _force_close_socket(entry.sock)
+                return
+            if len(self._h2_pool) >= MAX_POOL_GLOBAL:
+                _force_close_socket(entry.sock)
+                return
+            proj_count = sum(1 for k in self._h2_pool if k[0] == entry.project_id)
+            if proj_count >= MAX_POOL_PROJECT:
+                _force_close_socket(entry.sock)
+                return
+            old = self._h2_pool.get(key)
+            if old is not None:
+                _force_close_socket(old.sock)
+            self._h2_pool[key] = entry
+
+    def _acquire_external_slot(
+        self,
+        *,
+        project_id: str,
+        user_id: str,
+        target_hp: tuple[str, int],
+        kind: str,
+    ) -> ConcurrencyLease | None:
+        if self._concurrency_hook is None:
+            return None
+        try:
+            lease = self._concurrency_hook.acquire_slot(
+                project_id=project_id,
+                user_id=user_id,
+                target_hp=target_hp,
+                kind=kind,
+            )
+        except EgressGuardError:
+            raise
+        except Exception as exc:
+            raise StateUnavailableError("Unable to acquire concurrency slot; blocking request.") from exc
+        if not isinstance(lease, ConcurrencyLease):
+            raise StateUnavailableError("Malformed concurrency lease; blocking request.")
+        return lease
+
+    def _release_external_slot(self, lease: ConcurrencyLease | None) -> None:
+        if lease is None or self._concurrency_hook is None:
+            return
+        try:
+            self._concurrency_hook.release_slot(lease)
+        except Exception:
+            pass
 
     def _checkout_pooled(
         self,
@@ -1218,6 +1330,11 @@ class EgressGuardClient:
             for key in [k for k in self._pool if k[0] == project_id]:
                 sockets_to_close.append(self._pool.pop(key).sock)
                 closed += 1
+            for key in [k for k in self._h2_pool if k[0] == project_id]:
+                h2_entry = self._h2_pool.pop(key)
+                h2_entry.broken = True
+                sockets_to_close.append(h2_entry.sock)
+                closed += 1
             active_http = list(self._active_http.pop(project_id, ()))
             for slot in active_http:
                 slot.aborted = True
@@ -1248,6 +1365,10 @@ class EgressGuardClient:
             for entry in self._pool.values():
                 sockets_to_close.append(entry.sock)
             self._pool.clear()
+            for h2_entry in self._h2_pool.values():
+                h2_entry.broken = True
+                sockets_to_close.append(h2_entry.sock)
+            self._h2_pool.clear()
             for group in self._active_http.values():
                 for slot in group:
                     slot.aborted = True
@@ -1286,6 +1407,7 @@ class EgressGuardClient:
         connect_host_port: tuple[str, int] | None = None,
         keep_alive: bool = True,
         bypass_dns_cache: bool = False,
+        allow_encoded_traversal: bool = False,
     ) -> GuardedResponse:
         if protocol not in {"http/1.1", "h2"}:
             raise EgressGuardError("UNSUPPORTED_PROTOCOL", "Protocol must be 'http/1.1' or 'h2'.", http_status=400)
@@ -1312,6 +1434,7 @@ class EgressGuardClient:
                 tls_sni=tls_sni if hop == 0 else None,
                 connect_host_port=connect_host_port if hop == 0 else None,
                 bypass_dns_cache=bypass_dns_cache,
+                allow_encoded_traversal=allow_encoded_traversal if hop == 0 else False,
             )
             if canon_url.scheme not in {"http", "https"}:
                 raise InvalidUrlError("SCHEME_NOT_ALLOWED", "HTTP request requires http:// or https:// scheme.")
@@ -1322,28 +1445,52 @@ class EgressGuardClient:
             now_mono = self._dns_resolver.monotonic()
             reused = False
             sock: socket.socket | None = None
+            h2_entry: _PooledH2Connection | None = None
             target_hp = (canon_url.host, canon_url.port)
+            ext_lease = self._acquire_external_slot(
+                project_id=project_id,
+                user_id=user_id,
+                target_hp=target_hp,
+                kind="http",
+            )
             slot = _ActiveSlot(project_id=project_id, target_hp=target_hp, sock=None)
-            with self._pool_lock:
-                start_gen = self._abort_gen.get(project_id, 0)
-                global_http = sum(len(g) for g in self._active_http.values())
-                proj_http = len(self._active_http.get(project_id, ()))
-                tgt_http = sum(1 for s in self._active_http.get(project_id, ()) if s.target_hp == target_hp)
-                if global_http >= MAX_POOL_GLOBAL or proj_http >= MAX_POOL_PROJECT or tgt_http >= MAX_POOL_TARGET:
-                    raise EgressGuardError("CONCURRENCY_LIMIT_EXCEEDED", "Outbound HTTP concurrency limit exceeded.", http_status=429, retryable=True)
-                if protocol == "http/1.1" and keep_alive:
-                    sock = self._checkout_pooled_locked(
-                        project_id=project_id,
-                        origin=canon_url.origin,
-                        protocol=protocol,
-                        pinned_ip=resolved.primary_ip,
-                        scope_hash=snap.current_scope_hash,
-                        authz_id=authz_id,
-                        now_mono=now_mono,
-                    )
-                    reused = sock is not None
-                    slot.sock = sock
-                self._active_http.setdefault(project_id, set()).add(slot)
+            try:
+                with self._pool_lock:
+                    start_gen = self._abort_gen.get(project_id, 0)
+                    global_http = sum(len(g) for g in self._active_http.values())
+                    proj_http = len(self._active_http.get(project_id, ()))
+                    tgt_http = sum(1 for s in self._active_http.get(project_id, ()) if s.target_hp == target_hp)
+                    if global_http >= MAX_POOL_GLOBAL or proj_http >= MAX_POOL_PROJECT or tgt_http >= MAX_POOL_TARGET:
+                        raise EgressGuardError("CONCURRENCY_LIMIT_EXCEEDED", "Outbound HTTP concurrency limit exceeded.", http_status=429, retryable=True)
+                    if protocol == "http/1.1" and keep_alive:
+                        sock = self._checkout_pooled_locked(
+                            project_id=project_id,
+                            origin=canon_url.origin,
+                            protocol=protocol,
+                            pinned_ip=resolved.primary_ip,
+                            scope_hash=snap.current_scope_hash,
+                            authz_id=authz_id,
+                            now_mono=now_mono,
+                        )
+                        reused = sock is not None
+                        slot.sock = sock
+                    elif protocol == "h2" and keep_alive:
+                        h2_entry = self._checkout_h2_pooled_locked(
+                            project_id=project_id,
+                            origin=canon_url.origin,
+                            pinned_ip=resolved.primary_ip,
+                            scope_hash=snap.current_scope_hash,
+                            authz_id=authz_id,
+                            now_mono=now_mono,
+                        )
+                        if h2_entry is not None:
+                            sock = h2_entry.sock
+                            reused = True
+                            slot.sock = sock
+                    self._active_http.setdefault(project_id, set()).add(slot)
+            except Exception:
+                self._release_external_slot(ext_lease)
+                raise
 
             returned_to_pool = False
             try:
@@ -1392,22 +1539,43 @@ class EgressGuardClient:
                                 scope_hash=snap.current_scope_hash,
                                 authz_id=authz_id,
                                 pin_expires_at=resolved.expires_at,
+                                allow_invalid_tls=bool(self._allow_invalid_upstream_tls),
+                                ca_file=self._ca_file or "",
                             ),
                             start_gen=start_gen,
                         )
                         returned_to_pool = True
                 else:
-                    status, resp_hdrs, resp_body = _send_and_recv_http2(
+                    status, resp_hdrs, resp_body, used_h2_conn, h2_can_reuse = _send_and_recv_http2(
                         sock,
                         method=cur_method,
                         url=canon_url,
                         headers=cur_headers,
                         body=cur_body,
                         max_response_bytes=self._max_response_bytes,
+                        h2_conn=h2_entry.conn if h2_entry is not None else None,
                     )
                     with self._pool_lock:
-                        if slot.aborted or self._abort_gen.get(project_id, 0) != start_gen:
-                            raise EgressGuardError("KILL_SWITCH_ACTIVE", "In-flight HTTP/2 request aborted.", http_status=503)
+                        aborted = slot.aborted or self._abort_gen.get(project_id, 0) != start_gen
+                    if aborted:
+                        raise EgressGuardError("KILL_SWITCH_ACTIVE", "In-flight HTTP/2 request aborted.", http_status=503)
+                    if keep_alive and h2_can_reuse and resolved.ttl_seconds > 0:
+                        self._return_h2_pooled(
+                            _PooledH2Connection(
+                                sock=sock,
+                                conn=used_h2_conn,
+                                project_id=project_id,
+                                origin=canon_url.origin,
+                                pinned_ip=resolved.primary_ip,
+                                scope_hash=snap.current_scope_hash,
+                                authz_id=authz_id,
+                                pin_expires_at=resolved.expires_at,
+                                allow_invalid_tls=bool(self._allow_invalid_upstream_tls),
+                                ca_file=self._ca_file or "",
+                            ),
+                            start_gen=start_gen,
+                        )
+                        returned_to_pool = True
             except EgressGuardError:
                 raise
             except Exception as exc:
@@ -1425,6 +1593,7 @@ class EgressGuardClient:
                         active_set.discard(slot)
                         if not active_set:
                             self._active_http.pop(project_id, None)
+                self._release_external_slot(ext_lease)
 
             loc_values: list[str] = []
             if status in (301, 302, 303, 307, 308):
@@ -1517,15 +1686,25 @@ class EgressGuardClient:
             raise InvalidUrlError("SCHEME_NOT_ALLOWED", "WebSocket connection requires ws:// or wss:// scheme.")
 
         ws_target_hp = (canon_url.host, canon_url.port)
+        ext_ws_lease = self._acquire_external_slot(
+            project_id=project_id,
+            user_id=user_id,
+            target_hp=ws_target_hp,
+            kind="ws",
+        )
         slot = _ActiveSlot(project_id=project_id, target_hp=ws_target_hp)
-        with self._pool_lock:
-            start_gen = self._abort_gen.get(project_id, 0)
-            global_ws = sum(len(g) for g in self._active_ws_slots.values())
-            proj_ws = len(self._active_ws_slots.get(project_id, ()))
-            tgt_ws = sum(1 for s in self._active_ws_slots.get(project_id, ()) if s.target_hp == ws_target_hp)
-            if global_ws >= MAX_WS_GLOBAL or proj_ws >= MAX_WS_PROJECT or tgt_ws >= MAX_WS_TARGET:
-                raise EgressGuardError("CONCURRENCY_LIMIT_EXCEEDED", "Outbound WebSocket concurrency limit exceeded.", http_status=429, retryable=True)
-            self._active_ws_slots.setdefault(project_id, set()).add(slot)
+        try:
+            with self._pool_lock:
+                start_gen = self._abort_gen.get(project_id, 0)
+                global_ws = sum(len(g) for g in self._active_ws_slots.values())
+                proj_ws = len(self._active_ws_slots.get(project_id, ()))
+                tgt_ws = sum(1 for s in self._active_ws_slots.get(project_id, ()) if s.target_hp == ws_target_hp)
+                if global_ws >= MAX_WS_GLOBAL or proj_ws >= MAX_WS_PROJECT or tgt_ws >= MAX_WS_TARGET:
+                    raise EgressGuardError("CONCURRENCY_LIMIT_EXCEEDED", "Outbound WebSocket concurrency limit exceeded.", http_status=429, retryable=True)
+                self._active_ws_slots.setdefault(project_id, set()).add(slot)
+        except Exception:
+            self._release_external_slot(ext_ws_lease)
+            raise
 
         sock: socket.socket | None = None
         ws_obj: GuardedWebSocket | None = None
@@ -1625,6 +1804,7 @@ class EgressGuardClient:
                         sl.discard(slot)
                         if not sl:
                             self._active_ws_slots.pop(project_id, None)
+                self._release_external_slot(ext_ws_lease)
 
             ws_obj = GuardedWebSocket(
                 sock=sock,
@@ -1670,3 +1850,4 @@ class EgressGuardClient:
                         sl.discard(slot)
                         if not sl:
                             self._active_ws_slots.pop(project_id, None)
+                self._release_external_slot(ext_ws_lease)

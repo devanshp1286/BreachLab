@@ -157,6 +157,45 @@ class ConfigValidatorTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 Settings.load(_base_env(sec, BREACHLAB_ROLE="cli", POSTGRES_USER="audit_append"))
 
+    def test_internal_api_token_validation_and_rotation_support(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sec = Path(tmp)
+            _valid_secrets(sec)
+            # Missing proxy_control_token fails closed for internal_api role.
+            with self.assertRaisesRegex(ConfigError, "proxy_control_token"):
+                Settings.load(_base_env(sec, BREACHLAB_ROLE="internal_api"))
+
+            tok1 = base64.b64encode(os.urandom(32)).decode("ascii")
+            _write_secret(sec, "proxy_control_token", tok1)
+            cfg = Settings.load(_base_env(sec, BREACHLAB_ROLE="internal_api"))
+            self.assertEqual(cfg.proxy_control_tokens, (tok1,))
+            self.assertNotIn(tok1, repr(cfg))
+
+            # Optional previous token accepted during rotation overlap.
+            tok_prev = base64.b64encode(os.urandom(32)).decode("ascii")
+            _write_secret(sec, "proxy_control_token_previous", tok_prev)
+            cfg_rot = Settings.load(_base_env(sec, BREACHLAB_ROLE="internal_api"))
+            self.assertEqual(cfg_rot.proxy_control_tokens, (tok1, tok_prev))
+
+            # Group-readable token fails closed.
+            os.chmod(sec / "proxy_control_token", 0o440)
+            with self.assertRaisesRegex(ConfigError, "permissive mode"):
+                Settings.load(_base_env(sec, BREACHLAB_ROLE="internal_api"))
+            os.chmod(sec / "proxy_control_token", 0o400)
+
+            # Reusing kek as proxy_control_token is rejected.
+            kek_val = (sec / "kek").read_text(encoding="utf-8")
+            os.chmod(sec / "proxy_control_token", 0o600)
+            _write_secret(sec, "proxy_control_token", kek_val)
+            with self.assertRaisesRegex(ConfigError, "distinct"):
+                Settings.load(_base_env(sec, BREACHLAB_ROLE="internal_api"))
+
+            # Relative HISTORY_STORAGE_DIR rejected.
+            os.chmod(sec / "proxy_control_token", 0o600)
+            _write_secret(sec, "proxy_control_token", tok1)
+            with self.assertRaisesRegex(ConfigError, "HISTORY_STORAGE_DIR"):
+                Settings.load(_base_env(sec, BREACHLAB_ROLE="internal_api", HISTORY_STORAGE_DIR="relative/history"))
+
 
 if __name__ == "__main__":
     unittest.main()
